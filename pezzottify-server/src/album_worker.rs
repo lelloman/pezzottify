@@ -132,6 +132,12 @@ impl Worker {
             .map(|value| serde_json::from_str(&value))
             .transpose()?
             .unwrap_or_default();
+        if intent.revision != 0
+            && intent.run_at == candidate
+            && crate::power::recently_published("album_queue", intent.revision, &intent.run_at)
+        {
+            return Ok(());
+        }
         let remote = crate::power::schedule_revision("album_queue").await?;
         if intent.run_at != candidate || intent.revision == 0 || remote > intent.revision {
             intent.revision = intent

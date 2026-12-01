@@ -1093,6 +1093,12 @@ impl JobScheduler {
             .transpose()?
             .unwrap_or(serde_json::Value::Null);
         let old_revision = previous["revision"].as_i64().unwrap_or(0);
+        if !previous.is_null()
+            && previous["run_at"] == serde_json::json!(run_at)
+            && crate::power::recently_published("nightly", old_revision, &run_at)
+        {
+            return Ok(());
+        }
         let remote_revision = crate::power::schedule_revision("nightly").await?;
         let changed = previous.is_null()
             || previous["run_at"] != serde_json::json!(run_at)
