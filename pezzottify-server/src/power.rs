@@ -19,6 +19,33 @@ struct Client {
     wanted_epoch: AtomicU64,
     checked_epoch: AtomicU64,
     probe_notify: tokio::sync::Notify,
+    /// One controller lease shared by all background ("work") guards.
+    shared_work: tokio::sync::Mutex<SharedWork>,
+    work_linger: Duration,
+    /// Last successful wake schedule publication per key.
+    published: std::sync::Mutex<std::collections::HashMap<String, Published>>,
+}
+
+/// Background work (database operations, scheduler and worker ticks) used to
+/// PUT and DELETE a fresh lease per operation, several times a second. Guards
+/// now share one lease that lingers briefly after the last one ends; the node
+/// agent refuses to suspend while it exists, as with per-operation leases.
+#[derive(Default)]
+struct SharedWork {
+    holders: usize,
+    key: Option<String>,
+    renewal: Option<tokio::task::JoinHandle<()>>,
+    release: Option<tokio::task::JoinHandle<()>>,
+}
+
+const SHARED_WORK_LINGER: Duration = Duration::from_secs(10);
+/// Unchanged wake schedules are re-sent at most this often.
+const SCHEDULE_RESYNC: Duration = Duration::from_secs(60);
+
+struct Published {
+    revision: i64,
+    run_at: Option<String>,
+    at: std::time::Instant,
 }
 
 static CLIENT: OnceLock<Arc<Client>> = OnceLock::new();
@@ -54,9 +81,28 @@ impl Client {
 
 pub struct Guard {
     client: Arc<Client>,
-    key: String,
+    /// Own lease key; None for a holder of the shared work lease.
+    key: Option<String>,
     renewal: Option<tokio::task::JoinHandle<()>>,
     runtime: tokio::runtime::Handle,
+}
+
+async fn delete_lease(client: &Client, key: &str) {
+    for attempt in 0..3 {
+        if client
+            .call(
+                reqwest::Method::DELETE,
+                &format!("/leases/{key}"),
+                serde_json::Value::Null,
+            )
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(1 + attempt)).await;
+    }
+    tracing::error!("Activity release failed; node agent retains the guard until reconciliation");
 }
 
 impl Drop for Guard {
@@ -65,26 +111,37 @@ impl Drop for Guard {
             task.abort();
         }
         let client = self.client.clone();
-        let key = self.key.clone();
-        self.runtime.spawn(async move {
-            for attempt in 0..3 {
-                if client
-                    .call(
-                        reqwest::Method::DELETE,
-                        &format!("/leases/{key}"),
-                        serde_json::Value::Null,
-                    )
-                    .await
-                    .is_ok()
-                {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_secs(1 + attempt)).await;
+        match self.key.take() {
+            Some(key) => {
+                self.runtime
+                    .spawn(async move { delete_lease(&client, &key).await });
             }
-            tracing::error!(
-                "Activity release failed; node agent retains the guard until reconciliation"
-            );
-        });
+            None => {
+                let runtime = self.runtime.clone();
+                self.runtime.spawn(async move {
+                    let mut shared = client.shared_work.lock().await;
+                    shared.holders = shared.holders.saturating_sub(1);
+                    if shared.holders == 0 && shared.key.is_some() && shared.release.is_none() {
+                        let linger_client = client.clone();
+                        shared.release = Some(runtime.spawn(async move {
+                            tokio::time::sleep(linger_client.work_linger).await;
+                            let mut shared = linger_client.shared_work.lock().await;
+                            shared.release = None;
+                            if shared.holders > 0 {
+                                return;
+                            }
+                            if let Some(task) = shared.renewal.take() {
+                                task.abort();
+                            }
+                            if let Some(key) = shared.key.take() {
+                                // Keep the lock: a new holder must not reuse a key being deleted.
+                                delete_lease(&linger_client, &key).await;
+                            }
+                        }));
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -133,6 +190,9 @@ pub async fn initialize() -> anyhow::Result<Option<Guard>> {
         wanted_epoch: AtomicU64::new(0),
         checked_epoch: AtomicU64::new(0),
         probe_notify: tokio::sync::Notify::new(),
+        shared_work: tokio::sync::Mutex::new(SharedWork::default()),
+        work_linger: SHARED_WORK_LINGER,
+        published: std::sync::Mutex::new(std::collections::HashMap::new()),
     });
     client.report().await?;
     anyhow::ensure!(
@@ -159,6 +219,70 @@ pub async fn acquire(demand: bool) -> anyhow::Result<Option<Guard>> {
 }
 
 async fn acquire_for(client: &Arc<Client>, demand: bool) -> anyhow::Result<Guard> {
+    if !demand {
+        return acquire_shared_work(client).await;
+    }
+    acquire_own(client, demand).await
+}
+
+fn spawn_renewal(
+    client: &Arc<Client>,
+    key: String,
+    body: serde_json::Value,
+) -> tokio::task::JoinHandle<()> {
+    let renew_client = client.clone();
+    client.runtime.spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            if let Err(error) = renew_client
+                .call(
+                    reqwest::Method::PUT,
+                    &format!("/leases/{key}"),
+                    body.clone(),
+                )
+                .await
+            {
+                // Local guards never expire into "idle". The host inhibitor
+                // remains even if a controller lease expires during an outage.
+                tracing::warn!(%error, "Activity renewal unavailable");
+            }
+        }
+    })
+}
+
+async fn acquire_shared_work(client: &Arc<Client>) -> anyhow::Result<Guard> {
+    let mut shared = client.shared_work.lock().await;
+    if let Some(task) = shared.release.take() {
+        task.abort();
+    }
+    if shared.key.is_none() {
+        let key = format!(
+            "{}.{}",
+            client.instance,
+            client.sequence.fetch_add(1, Ordering::Relaxed)
+        );
+        let body = serde_json::json!({"kind": "work", "wake": false});
+        // Admission: the node agent rejects a new lease while it is fenced for suspend.
+        client
+            .call(
+                reqwest::Method::PUT,
+                &format!("/leases/{key}"),
+                body.clone(),
+            )
+            .await?;
+        shared.renewal = Some(spawn_renewal(client, key.clone(), body));
+        shared.key = Some(key);
+    }
+    shared.holders += 1;
+    Ok(Guard {
+        client: client.clone(),
+        key: None,
+        renewal: None,
+        runtime: client.runtime.clone(),
+    })
+}
+
+async fn acquire_own(client: &Arc<Client>, demand: bool) -> anyhow::Result<Guard> {
     let key = format!(
         "{}.{}",
         client.instance,
@@ -167,7 +291,7 @@ async fn acquire_for(client: &Arc<Client>, demand: bool) -> anyhow::Result<Guard
     let body = serde_json::json!({"kind": if demand { "demand" } else { "work" }, "wake": false});
     let mut guard = Guard {
         client: client.clone(),
-        key: key.clone(),
+        key: Some(key.clone()),
         renewal: None,
         // Background jobs can enter a temporary runtime. Guard renewal and
         // release must survive that runtime, including on errors/cancellation.
@@ -180,26 +304,7 @@ async fn acquire_for(client: &Arc<Client>, demand: bool) -> anyhow::Result<Guard
             body.clone(),
         )
         .await?;
-    let renew_client = client.clone();
-    let renew_key = key.clone();
-    let renewal = client.runtime.spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            if let Err(error) = renew_client
-                .call(
-                    reqwest::Method::PUT,
-                    &format!("/leases/{renew_key}"),
-                    body.clone(),
-                )
-                .await
-            {
-                // Local guards never expire into "idle". The host inhibitor
-                // remains even if a controller lease expires during an outage.
-                tracing::warn!(%error, "Activity renewal unavailable");
-            }
-        }
-    });
-    guard.renewal = Some(renewal);
+    guard.renewal = Some(spawn_renewal(client, key, body));
     Ok(guard)
 }
 
@@ -286,8 +391,35 @@ pub async fn schedule(key: &str, revision: i64, run_at: Option<String>) -> anyho
                 serde_json::json!({"revision":revision,"run_at":run_at}),
             )
             .await?;
+        client.published.lock().unwrap().insert(
+            key.to_owned(),
+            Published {
+                revision,
+                run_at,
+                at: std::time::Instant::now(),
+            },
+        );
     }
     Ok(())
+}
+
+/// True when this exact schedule was published successfully within the last
+/// minute. Callers skip the remote revision check and the PUT in that case:
+/// the scheduler loop runs every second and the album worker every five.
+pub fn recently_published(key: &str, revision: i64, run_at: &Option<String>) -> bool {
+    let Some(client) = CLIENT.get() else {
+        return false;
+    };
+    client
+        .published
+        .lock()
+        .unwrap()
+        .get(key)
+        .is_some_and(|last| {
+            last.revision == revision
+                && &last.run_at == run_at
+                && last.at.elapsed() < SCHEDULE_RESYNC
+        })
 }
 
 pub async fn schedules_synced(value: bool) {
@@ -424,30 +556,44 @@ mod runtime_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn guard_release_survives_background_job_runtime_shutdown() {
+    /// Fake node agent: answers 200 and counts lease PUTs and DELETEs.
+    async fn fake_agent() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        Arc<AtomicU64>,
+        Arc<AtomicU64>,
+    ) {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("agent.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let (released_tx, released_rx) = tokio::sync::oneshot::channel();
+        let (puts, deletes) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let (p, d) = (puts.clone(), deletes.clone());
         tokio::spawn(async move {
-            let mut released_tx = Some(released_tx);
             loop {
                 let (mut connection, _) = listener.accept().await.unwrap();
-                let mut request = vec![0; 8192];
-                let size = connection.read(&mut request).await.unwrap();
-                let is_release = request[..size].starts_with(b"DELETE ");
-                connection
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await
-                    .unwrap();
-                if is_release {
-                    released_tx.take().unwrap().send(()).unwrap();
-                    break;
-                }
+                let (p, d) = (p.clone(), d.clone());
+                tokio::spawn(async move {
+                    let mut request = vec![0; 8192];
+                    let size = connection.read(&mut request).await.unwrap_or(0);
+                    let head = &request[..size];
+                    if head.starts_with(b"PUT /services/test/leases/") {
+                        p.fetch_add(1, Ordering::SeqCst);
+                    } else if head.starts_with(b"DELETE /services/test/leases/") {
+                        d.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let _ = connection
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
             }
         });
-        let client = Arc::new(Client {
+        (directory, socket, puts, deletes)
+    }
+
+    fn test_client(socket: std::path::PathBuf, linger: Duration) -> Arc<Client> {
+        Arc::new(Client {
             runtime: tokio::runtime::Handle::current(),
             http: reqwest::Client::builder()
                 .unix_socket(socket)
@@ -465,7 +611,26 @@ mod runtime_tests {
             wanted_epoch: AtomicU64::new(0),
             checked_epoch: AtomicU64::new(0),
             probe_notify: tokio::sync::Notify::new(),
-        });
+            shared_work: tokio::sync::Mutex::new(SharedWork::default()),
+            work_linger: linger,
+            published: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
+    async fn wait_for(counter: &AtomicU64, value: u64) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while counter.load(Ordering::SeqCst) < value {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guard_release_survives_background_job_runtime_shutdown() {
+        let (_dir, socket, puts, deletes) = fake_agent().await;
+        let client = test_client(socket, Duration::from_millis(50));
         tokio::task::spawn_blocking(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -479,9 +644,48 @@ mod runtime_tests {
         })
         .await
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(3), released_rx)
-            .await
-            .unwrap()
-            .unwrap();
+        wait_for(&deletes, 1).await;
+        assert_eq!(puts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn background_work_shares_one_lease_until_it_goes_quiet() {
+        let (_dir, socket, puts, deletes) = fake_agent().await;
+        let client = test_client(socket, Duration::from_millis(200));
+        // A burst of short operations, sequential and overlapping.
+        for _ in 0..20 {
+            let guard = acquire_for(&client, false).await.unwrap();
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let overlapping: Vec<_> =
+            futures::future::join_all((0..10).map(|_| acquire_for(&client, false)))
+                .await
+                .into_iter()
+                .map(Result::unwrap)
+                .collect();
+        drop(overlapping);
+        assert_eq!(
+            puts.load(Ordering::SeqCst),
+            1,
+            "one lease for the whole burst"
+        );
+        assert_eq!(deletes.load(Ordering::SeqCst), 0, "still lingering");
+        wait_for(&deletes, 1).await;
+        // After it lapsed, new work takes a fresh lease (admission is checked again).
+        let _guard = acquire_for(&client, false).await.unwrap();
+        assert_eq!(puts.load(Ordering::SeqCst), 2);
+        assert!(client.shared_work.lock().await.key.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn demand_guards_keep_their_own_leases() {
+        let (_dir, socket, puts, deletes) = fake_agent().await;
+        let client = test_client(socket, Duration::from_millis(50));
+        for _ in 0..3 {
+            drop(acquire_for(&client, true).await.unwrap());
+        }
+        wait_for(&deletes, 3).await;
+        assert_eq!(puts.load(Ordering::SeqCst), 3);
     }
 }
