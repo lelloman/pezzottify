@@ -26,10 +26,12 @@ struct Client {
     published: std::sync::Mutex<std::collections::HashMap<String, Published>>,
 }
 
-/// Background work (database operations, scheduler and worker ticks) used to
-/// PUT and DELETE a fresh lease per operation, several times a second. Guards
-/// now share one lease that lingers briefly after the last one ends; the node
-/// agent refuses to suspend while it exists, as with per-operation leases.
+/// Background work (database operations, scheduler and worker ticks) shares
+/// one lease while any of it is running; the node agent refuses to suspend
+/// while it exists. It is released as soon as the last holder ends: periodic
+/// polls (report delivery every second, the album queue and the media probe
+/// every five) also take work guards, so any linger would bridge every gap and
+/// keep the node awake forever.
 #[derive(Default)]
 struct SharedWork {
     holders: usize,
@@ -38,7 +40,7 @@ struct SharedWork {
     release: Option<tokio::task::JoinHandle<()>>,
 }
 
-const SHARED_WORK_LINGER: Duration = Duration::from_secs(10);
+const SHARED_WORK_LINGER: Duration = Duration::ZERO;
 /// Unchanged wake schedules are re-sent at most this often.
 const SCHEDULE_RESYNC: Duration = Duration::from_secs(60);
 
@@ -676,6 +678,24 @@ mod runtime_tests {
         let _guard = acquire_for(&client, false).await.unwrap();
         assert_eq!(puts.load(Ordering::SeqCst), 2);
         assert!(client.shared_work.lock().await.key.is_some());
+    }
+
+    /// Regression: a one-second poller must leave the node lease-free between
+    /// polls, or the node agent can never fence for suspend.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn periodic_polls_release_the_shared_lease_between_ticks() {
+        let (_dir, socket, puts, deletes) = fake_agent().await;
+        let client = test_client(socket, SHARED_WORK_LINGER);
+        for tick in 1..=5u64 {
+            drop(acquire_for(&client, false).await.unwrap());
+            wait_for(&deletes, tick).await;
+            let shared = client.shared_work.lock().await;
+            assert!(shared.key.is_none(), "lease still held between polls");
+            assert_eq!(shared.holders, 0);
+            drop(shared);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(puts.load(Ordering::SeqCst), 5);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
