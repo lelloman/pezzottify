@@ -137,9 +137,9 @@ export const useUserStore = defineStore("user", () => {
     }
   };
 
-  const createPlaylist = async (callback) => {
+  const createPlaylist = async (callback, trackIds = []) => {
     // Server returns just the playlist ID (string), not a full playlist object
-    const newPlaylistId = await remoteStore.createNewPlaylist();
+    const newPlaylistId = await remoteStore.createNewPlaylist(trackIds);
     if (!newPlaylistId) {
       callback(null);
       return;
