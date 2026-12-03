@@ -31,7 +31,7 @@
         <div
           class="contextMenuItem"
           v-for="(subItem, subIndex) in item.subMenu()"
-          :key="subItem.name"
+          :key="subItem.key ?? subIndex"
           @click.stop="executeSubItemAction([index, item], [subIndex, subItem])"
         >
           {{ subItem.name }}

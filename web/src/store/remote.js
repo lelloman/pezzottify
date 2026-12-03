@@ -102,11 +102,11 @@ export const useRemoteStore = defineStore("remote", () => {
     }
   };
 
-  const createNewPlaylist = async () => {
+  const createNewPlaylist = async (trackIds = []) => {
     try {
       const response = await axios.post("/v1/user/playlist", {
         name: "New Playlist",
-        track_ids: [],
+        track_ids: trackIds,
       });
       return response.data;
     } catch (error) {

@@ -20,6 +20,7 @@ import DownloadIcon from "@/components/icons/DownloadIcon.vue";
 import PlusIcon from "@/components/icons/PlusIcon.vue";
 import ContextMenu from "@/components/common/contextmenu/ContextMenu.vue";
 import { computed, ref, markRaw } from "vue";
+import { useRouter } from "vue-router";
 import { MAX_COMPONENTS } from "@/utils/gravity";
 import PlaylistPlusIcon from "@/components/icons/PlaylistPlusIcon.vue";
 import RadioIcon from "@/components/icons/RadioIcon.vue";
@@ -49,6 +50,7 @@ const props = defineProps({
 const contextMenu = ref(null);
 const lyricsNotice = ref(null);
 const userStore = useUserStore();
+const router = useRouter();
 const playback = usePlaybackStore();
 
 const trackId = ref(null);
@@ -68,11 +70,36 @@ const makeAddToPlaylistSubMenu = () => {
     "Make add to playlist sub menu, userStore.playlistsData.list.length: ",
     userStore.playlistsData.list.length,
   );
-  return userStore.playlistsData.list.map((playlist) => ({
-    name: playlist.name,
-    action: () =>
-      userStore.addTracksToPlaylist(playlist.id, [trackId.value], () => {}),
-  }));
+  return [
+    {
+      key: "__new_playlist__",
+      name: "+ New playlist",
+      action: () => createPlaylistWithTrack(trackId.value),
+    },
+    ...userStore.playlistsData.list.map((playlist) => ({
+      key: playlist.id,
+      name: playlist.name,
+      action: () =>
+        userStore.addTracksToPlaylist(playlist.id, [trackId.value], () => {}),
+    })),
+  ];
+};
+
+const createPlaylistWithTrack = async (selectedTrackId) => {
+  if (!selectedTrackId) return;
+  await userStore.createPlaylist(
+    (result) => {
+      const id = typeof result === "string" ? result : result?.id;
+      if (id) {
+        router.push({
+          name: "playlist",
+          params: { playlistId: id },
+          query: { edit: "true" },
+        });
+      }
+    },
+    [selectedTrackId],
+  );
 };
 
 const visibleMenuItems = computed(() =>
