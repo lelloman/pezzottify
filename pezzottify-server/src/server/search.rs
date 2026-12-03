@@ -18,7 +18,6 @@ use simple_server::web::{
     routing::{get, post, put},
     Json, Router,
 };
-use std::collections::HashSet;
 use std::convert::Infallible;
 use std::time::{Duration, Instant};
 
@@ -388,19 +387,21 @@ async fn streaming_search(
     let tasks = server_state.runtime_tasks.tasks.clone();
     tasks.spawn(async move {
         let started = Instant::now();
+        let exclude_unavailable = params.exclude_unavailable;
         let query = params.q.clone();
         let mode = params.search_mode;
-        let available_results = match server_state
+        // Unavailable content can be streamed through the proxy, so unless the
+        // client opts out it is ranked together with downloaded content in a
+        // single pass over the whole catalog.
+        let results = match server_state
             .database
             .search_read
             .run(DbPriority::Interactive, move |search_vault| {
-                Ok(run_available_search(
-                    search_vault,
-                    &query,
-                    max_results,
-                    None,
-                    mode,
-                ))
+                Ok(if exclude_unavailable {
+                    run_available_search(search_vault, &query, max_results, None, mode)
+                } else {
+                    run_search(search_vault, &query, max_results, None, mode)
+                })
             })
             .await
         {
@@ -408,15 +409,10 @@ async fn streaming_search(
             Err(_) => return,
         };
 
-        let available_count = available_results.len();
-        let seen: HashSet<_> = available_results
-            .iter()
-            .map(|result| (result.item_type, result.item_id.clone()))
-            .collect();
         let pipeline_config = server_state.config.streaming_search.clone();
         let user_manager = server_state.user_manager.clone();
         let query = params.q.clone();
-        let available_sections = match server_state
+        let sections = match server_state
             .database
             .catalog_read
             .run(DbPriority::Interactive, move |catalog_store| {
@@ -425,72 +421,22 @@ async fn streaming_search(
                     user_manager.as_ref(),
                     pipeline_config,
                 );
-                Ok(pipeline.execute(&query, available_results))
+                Ok(pipeline.execute(&query, results))
             })
             .await
         {
-            Ok(sections) => filter_sections_by_availability(sections),
+            Ok(sections) if exclude_unavailable => filter_sections_by_availability(sections),
+            Ok(sections) => sections,
             Err(_) => return,
         };
 
-        // Send the playable phase immediately. Its Done marker is replaced by
-        // one final marker after the optional full-catalog phase.
-        for section in available_sections
+        for section in sections
             .into_iter()
             .filter(|section| !matches!(section, SearchSection::Done { .. }))
         {
             let json = serde_json::to_string(&section).unwrap_or_else(|_| "{}".to_string());
             if sender.send(Ok(Event::default().data(json))).await.is_err() {
                 return;
-            }
-        }
-
-        if !params.exclude_unavailable && available_count < desired_results {
-            let query = params.q.clone();
-            let mode = params.search_mode;
-            if let Ok(full_results) = server_state
-                .database
-                .search_read
-                .run(DbPriority::Interactive, move |search_vault| {
-                    Ok(run_search(search_vault, &query, max_results, None, mode))
-                })
-                .await
-            {
-                let missing = desired_results.saturating_sub(available_count);
-                let supplemental: Vec<_> = full_results
-                    .into_iter()
-                    .filter(|result| !seen.contains(&(result.item_type, result.item_id.clone())))
-                    .collect();
-                if !supplemental.is_empty() {
-                    if let Ok(items) = server_state
-                        .database
-                        .catalog_read
-                        .run(DbPriority::Interactive, move |catalog_store| {
-                            Ok(supplemental
-                                .into_iter()
-                                .filter_map(|result| {
-                                    resolve::resolve_to_result(
-                                        catalog_store,
-                                        &result.item_id,
-                                        result.item_type,
-                                    )
-                                })
-                                .filter(|item| !is_result_available(item))
-                                .take(missing)
-                                .collect::<Vec<_>>())
-                        })
-                        .await
-                    {
-                        if !items.is_empty() {
-                            let section = SearchSection::MoreResults { items };
-                            let json = serde_json::to_string(&section)
-                                .unwrap_or_else(|_| "{}".to_string());
-                            if sender.send(Ok(Event::default().data(json))).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                }
             }
         }
 

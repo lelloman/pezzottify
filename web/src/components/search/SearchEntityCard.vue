@@ -84,8 +84,9 @@ const canPlay = computed(
   () =>
     props.result.type !== "Track" ||
     user.isProxyModeEnabled ||
-    !props.result.availability ||
-    props.result.availability === "available",
+    (props.result.available !== false &&
+      (!props.result.availability ||
+        props.result.availability === "available")),
 );
 const play = () => {
   if (!canPlay.value) return;
