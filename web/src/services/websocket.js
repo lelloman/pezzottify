@@ -33,6 +33,19 @@ let pongTimeout = null;
 let connectionStartedAt = 0;
 
 let keepAliveProvider = null;
+let reconnectPreparer = null;
+const PREPARE_TIMEOUT_MS = 15000;
+
+/**
+ * Register async work to run before each reconnect attempt, once the server
+ * is known to be ready. The socket authenticates with a cookie that only the
+ * session endpoint rewrites, so this is where an expired token gets replaced.
+ * A failure does not block the attempt. Pass null to clear it.
+ * @param {(() => Promise<unknown>) | null} preparer
+ */
+export function setReconnectPreparer(preparer) {
+  reconnectPreparer = typeof preparer === "function" ? preparer : null;
+}
 
 /**
  * Register a predicate that keeps liveness and reconnect work running while
@@ -98,9 +111,21 @@ function reconnectWhenReady() {
     scheduleReconnect();
   }, 5000);
   // Availability polling must never wake an otherwise idle server.
+  const stillWanted = () => reconnectCheck === check && foreground() && connectionDesired && !socket.value;
   powerStatus({ signal: check.signal })
-    .then((state) => {
-      if (reconnectCheck === check && foreground() && state === "ready" && connectionDesired && !socket.value) connect();
+    .then(async (state) => {
+      if (state !== "ready" || !stillWanted()) return;
+      if (reconnectPreparer) {
+        clearTimeout(checkTimeout);
+        checkTimeout = setTimeout(() => {
+          if (reconnectCheck !== check) return;
+          cancelAvailabilityCheck();
+          scheduleReconnect();
+        }, PREPARE_TIMEOUT_MS);
+        try { await reconnectPreparer(); }
+        catch (error) { console.warn("[WS] Reconnect preparation failed:", error); }
+      }
+      if (stillWanted()) connect();
     })
     .catch(() => {})
     .finally(() => {

@@ -31,7 +31,7 @@ globalThis.WebSocket = class {
     this.onmessage({ data: JSON.stringify({ type: "connected", payload: { device_id: 1 } }) });
   }
 };
-const { connect, disconnect, wsConnected, setKeepAliveProvider } = await import("./websocket.js");
+const { connect, disconnect, wsConnected, setKeepAliveProvider, setReconnectPreparer } = await import("./websocket.js");
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 const reply = (state) => new Response(JSON.stringify({ state }), {
   headers: { "content-type": "application/json" },
@@ -234,4 +234,34 @@ test("a playing hidden tab keeps its heartbeat and reconnects while hidden", asy
     t.mock.timers.tick(3600000);
     assert.equal(replacement.sent.length, sentBefore);
   } finally { setKeepAliveProvider(null); disconnect(); document.hidden = false; }
+});
+
+test("reconnect refreshes the session cookie first, and a failed refresh still reconnects", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  globalThis.fetch = async () => reply("ready");
+  const order = [];
+  let fail = false;
+  setReconnectPreparer(async () => {
+    order.push("prepare");
+    if (fail) throw new Error("session check failed");
+  });
+  try {
+    connect();
+    assert.deepEqual(order, []);
+    const original = sockets.at(-1);
+    original.confirm();
+    original.close(1006);
+    t.mock.timers.tick(30000); await flush(); await flush();
+    assert.deepEqual(order, ["prepare"]);
+    const replacement = sockets.at(-1);
+    assert.notEqual(replacement, original);
+    replacement.confirm();
+    assert.equal(wsConnected.value, true);
+
+    fail = true;
+    replacement.close(1006);
+    t.mock.timers.tick(30000); await flush(); await flush();
+    assert.deepEqual(order, ["prepare", "prepare"]);
+    assert.notEqual(sockets.at(-1), replacement);
+  } finally { setReconnectPreparer(null); disconnect(); }
 });

@@ -84,6 +84,10 @@ export const useAuthStore = defineStore("auth", {
         playbackSessionStore.setPlaybackStore(playbackStore);
         playbackStore.setSessionStore(playbackSessionStore);
 
+        // The socket authenticates with the session cookie, which only the
+        // session endpoint rewrites. Token refreshes elsewhere leave it stale,
+        // so refresh it before every reconnect.
+        ws.setReconnectPreparer(() => axios.get("/v1/auth/session"));
         ws.connect();
         playbackSessionStore.initialize();
 
@@ -144,6 +148,7 @@ export const useAuthStore = defineStore("auth", {
       // Unregister handlers and disconnect WebSocket before clearing auth
       ws.unregisterHandler("sync");
       ws.unregisterHandler("playback");
+      ws.setReconnectPreparer(null);
       ws.disconnect();
 
       // Cleanup sync state and reset user store
