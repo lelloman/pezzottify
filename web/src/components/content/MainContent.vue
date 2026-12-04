@@ -57,6 +57,7 @@ import NowPlaying from "@/components/NowPlaying.vue";
 import Steering from "@/components/content/Steering.vue";
 import { useRoute } from "vue-router";
 import { useDebugStore } from "@/store/debug";
+import { useUserStore } from "@/store/user";
 import { storeToRefs } from "pinia";
 import SearchWrapper from "./SearchWrapper.vue";
 import { streamingSearch } from "@/services/streamingSearch";
@@ -64,6 +65,11 @@ import { authenticatedFetch } from "@/services/authenticatedFetch.js";
 
 const debugStore = useDebugStore();
 const { useOrganicSearch, excludeUnavailable } = storeToRefs(debugStore);
+const userStore = useUserStore();
+// With proxy streaming on, unavailable content is playable, so never hide it.
+const shouldExcludeUnavailable = computed(
+  () => excludeUnavailable.value && !userStore.isProxyModeEnabled,
+);
 
 const results = ref([]);
 const streamingSections = ref([]);
@@ -134,7 +140,7 @@ const fetchCatalogResults = async (query, filters) => {
     query,
     resolve: true,
     limit: 15,
-    exclude_unavailable: excludeUnavailable.value,
+    exclude_unavailable: shouldExcludeUnavailable.value,
     search_mode: "expanded",
   };
   if (filters) {
@@ -174,7 +180,7 @@ const fetchStreamingResults = (query, version) => {
       if (version !== searchVersion) return;
       isStreamingLoading.value = false;
     },
-    { excludeUnavailable: excludeUnavailable.value },
+    { excludeUnavailable: shouldExcludeUnavailable.value },
   );
 };
 
