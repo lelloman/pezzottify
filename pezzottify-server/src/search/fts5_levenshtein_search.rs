@@ -291,6 +291,45 @@ impl Fts5LevenshteinSearchVault {
         })
     }
 
+    /// Open an existing, fully built index without ever writing to it.
+    ///
+    /// Unlike `new_lazy`, this skips table creation and the startup
+    /// maintenance of the previous index, so tools can query a live server's
+    /// database safely. Fails if the active index is not ready.
+    pub fn open_read_only(db_path: &Path) -> Result<Self> {
+        let open = || -> Result<Connection> {
+            let conn = Connection::open_with_flags(
+                db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            conn.busy_timeout(std::time::Duration::from_secs(10))?;
+            Ok(conn)
+        };
+        let write_conn = open()?;
+        let read_conn = open()?;
+        let active_schema_version = Self::get_metadata(&read_conn, "active_search_schema_version")
+            .and_then(|value| value.parse::<i64>().ok());
+        if active_schema_version != Some(SEARCH_INDEX_SCHEMA_VERSION)
+            || !Self::is_enriched_index(&read_conn, ACTIVE_INDEX)?
+        {
+            bail!(
+                "search index at {} is not a ready schema {} index",
+                db_path.display(),
+                SEARCH_INDEX_SCHEMA_VERSION
+            );
+        }
+        let vocabulary = Self::load_vocabulary_from_index(&read_conn)?;
+        Ok(Self {
+            read_conn: Mutex::new(read_conn),
+            write_conn: Mutex::new(write_conn),
+            vocabulary: RwLock::new(vocabulary),
+            max_edit_distance: 2,
+            build_options: SearchBuildOptions::default(),
+            state: RwLock::new(IndexState::Ready),
+        })
+    }
+
     /// Create a new vault with custom max edit distance (blocking).
     pub fn with_max_distance(
         catalog_store: Arc<dyn CatalogStore>,
@@ -2390,6 +2429,28 @@ impl Fts5LevenshteinSearchVault {
             .collect()
     }
 
+    /// Whether at most `max_matches` rows contain `term`. Counting stops at the
+    /// cap, so a common word costs no more than a rare one.
+    fn term_is_selective(
+        conn: &Connection,
+        index_table: &str,
+        term: &str,
+        max_matches: usize,
+    ) -> bool {
+        let sql = format!(
+            "SELECT count(*) FROM (
+                 SELECT 1 FROM {index_table} WHERE {index_table} MATCH ?1 LIMIT ?2
+             )"
+        );
+        conn.query_row(
+            &sql,
+            rusqlite::params![Self::fts_phrase(term), (max_matches + 1) as i64],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|count| count as usize <= max_matches)
+        .unwrap_or(false)
+    }
+
     fn quoted_phrase(query: &str) -> Option<&str> {
         let trimmed = query.trim();
         (trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"'))
@@ -2451,38 +2512,51 @@ impl Fts5LevenshteinSearchVault {
                     &filter,
                 ),
             });
+            let all_tokens = self.query_enriched_channel(
+                &conn,
+                index_table,
+                &tokens
+                    .iter()
+                    .map(|token| Self::fts_phrase(token))
+                    .collect::<Vec<_>>()
+                    .join(" AND "),
+                candidate_limit,
+                &filter,
+            );
+            // Partial matches only help when items matching every word are
+            // scarce. Ranking an OR over a common word ("the") means scoring
+            // millions of rows, so such words are left out of it entirely.
+            let any_token_terms = if tokens.len() > 1 && all_tokens.len() < candidate_limit {
+                tokens
+                    .iter()
+                    .filter(|token| {
+                        Self::term_is_selective(&conn, index_table, token, ANY_TOKEN_MAX_MATCHES)
+                    })
+                    .map(|token| Self::fts_phrase(token))
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             channels.push(ProviderEvidence {
                 provider_id: "lexical.all_tokens".into(),
                 delivery: CandidateDelivery::Immediate,
                 weight: 2.0,
-                candidates: self.query_enriched_channel(
-                    &conn,
-                    index_table,
-                    &tokens
-                        .iter()
-                        .map(|token| Self::fts_phrase(token))
-                        .collect::<Vec<_>>()
-                        .join(" AND "),
-                    candidate_limit,
-                    &filter,
-                ),
+                candidates: all_tokens,
             });
-            channels.push(ProviderEvidence {
-                provider_id: "lexical.any_token".into(),
-                delivery: CandidateDelivery::Immediate,
-                weight: 1.0,
-                candidates: self.query_enriched_channel(
-                    &conn,
-                    index_table,
-                    &tokens
-                        .iter()
-                        .map(|token| Self::fts_phrase(token))
-                        .collect::<Vec<_>>()
-                        .join(" OR "),
-                    candidate_limit,
-                    &filter,
-                ),
-            });
+            if !any_token_terms.is_empty() {
+                channels.push(ProviderEvidence {
+                    provider_id: "lexical.any_token".into(),
+                    delivery: CandidateDelivery::Immediate,
+                    weight: 1.0,
+                    candidates: self.query_enriched_channel(
+                        &conn,
+                        index_table,
+                        &any_token_terms.join(" OR "),
+                        candidate_limit,
+                        &filter,
+                    ),
+                });
+            }
 
             let corrected = Self::normalize_text(&self.correct_query(&normalized));
             let typo_expression = self
@@ -2550,6 +2624,9 @@ impl Fts5LevenshteinSearchVault {
 const POPULARITY_WEIGHT: f64 = 0.5;
 const EXPANDED_TOKEN_CANDIDATES: usize = 3;
 const EXPANDED_MAX_VARIANTS: usize = 16;
+/// Words matching more rows than this are left out of the any-word search
+/// pass: ranking them costs seconds and their partial matches are noise.
+const ANY_TOKEN_MAX_MATCHES: usize = 100_000;
 
 impl SearchVault for Fts5LevenshteinSearchVault {
     fn search(
@@ -4245,6 +4322,74 @@ mod tests {
             "chopin_etude"
         );
         assert!(vault.search("\"chopin etude\"", 10, None).is_empty());
+    }
+
+    #[test]
+    fn enriched_search_keeps_partial_matches_but_skips_common_words() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("search.db");
+        let track = |id: &str, name: &str| SearchableItem {
+            id: id.into(),
+            name: name.into(),
+            content_type: SearchableContentType::Track,
+            additional_text: Vec::new(),
+            is_available: true,
+        };
+        let items = vec![
+            track("blue_train", "Blue Train"),
+            track("blue_monk", "Blue Monk"),
+            track("night_train", "Night Train"),
+        ];
+        let vault = Fts5LevenshteinSearchVault::new(
+            Arc::new(MockCatalogStore::new(items)),
+            &db_path,
+            &crate::backup::DbRegistry::new(),
+        )
+        .unwrap();
+
+        // No item has every word, so partial matches still come through.
+        let ids: Vec<_> = vault
+            .search("monk zzqxv", 10, None)
+            .into_iter()
+            .map(|result| result.item_id)
+            .collect();
+        assert_eq!(ids, vec!["blue_monk"]);
+
+        let conn = vault.read_conn.lock().unwrap();
+        let selective = |term: &str, cap: usize| {
+            Fts5LevenshteinSearchVault::term_is_selective(&conn, ACTIVE_INDEX, term, cap)
+        };
+        assert!(selective("monk", 1));
+        assert!(!selective("blue", 1));
+        assert!(selective("blue", 2));
+    }
+
+    #[test]
+    fn read_only_vault_serves_an_existing_index() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("search.db");
+        let items = vec![SearchableItem {
+            id: "your_song".into(),
+            name: "Your Song".into(),
+            content_type: SearchableContentType::Track,
+            additional_text: vec!["artist:Elton John".into()],
+            is_available: true,
+        }];
+        drop(
+            Fts5LevenshteinSearchVault::new(
+                Arc::new(MockCatalogStore::new(items)),
+                &db_path,
+                &crate::backup::DbRegistry::new(),
+            )
+            .unwrap(),
+        );
+
+        let vault = Fts5LevenshteinSearchVault::open_read_only(&db_path).unwrap();
+        assert_eq!(vault.search("your song", 10, None)[0].item_id, "your_song");
+
+        let empty = temp_dir.path().join("empty.db");
+        Connection::open(&empty).unwrap();
+        assert!(Fts5LevenshteinSearchVault::open_read_only(&empty).is_err());
     }
 
     #[test]

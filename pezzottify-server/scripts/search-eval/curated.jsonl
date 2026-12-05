@@ -1,0 +1,22 @@
+{"group": "famous", "query": "your song", "type": "track", "expect": {"title": "Your Song", "artist": "Elton John"}}
+{"group": "famous", "query": "bohemian rhapsody", "type": "track", "expect": {"title": "Bohemian Rhapsody", "artist": "Queen"}}
+{"group": "famous", "query": "hey jude", "type": "track", "expect": {"title": "Hey Jude", "artist": "The Beatles"}}
+{"group": "famous", "query": "yesterday", "type": "track", "expect": {"title": "Yesterday", "artist": "The Beatles"}}
+{"group": "famous", "query": "imagine", "type": "track", "expect": {"title": "Imagine", "artist": "John Lennon"}}
+{"group": "famous", "query": "smells like teen spirit", "type": "track", "expect": {"title": "Smells Like Teen Spirit", "artist": "Nirvana"}}
+{"group": "famous", "query": "wonderwall", "type": "track", "expect": {"title": "Wonderwall", "artist": "Oasis"}}
+{"group": "famous", "query": "creep", "type": "track", "expect": {"title": "Creep", "artist": "Radiohead"}}
+{"group": "famous", "query": "billie jean", "type": "track", "expect": {"title": "Billie Jean", "artist": "Michael Jackson"}}
+{"group": "famous", "query": "hotel california", "type": "track", "expect": {"title": "Hotel California", "artist": "Eagles"}}
+{"group": "famous", "query": "let it be", "type": "track", "expect": {"title": "Let It Be", "artist": "The Beatles"}}
+{"group": "famous", "query": "elton john", "type": "artist", "expect": {"title": "Elton John"}}
+{"group": "famous", "query": "queen", "type": "artist", "expect": {"title": "Queen"}}
+{"group": "famous", "query": "the beatles", "type": "artist", "expect": {"title": "The Beatles"}}
+{"group": "famous", "query": "radiohead", "type": "artist", "expect": {"title": "Radiohead"}}
+{"group": "famous", "query": "abbey road", "type": "album", "expect": {"title": "Abbey Road", "artist": "The Beatles"}}
+{"group": "famous", "query": "kind of blue", "type": "album", "expect": {"title": "Kind Of Blue", "artist": "Miles Davis"}}
+{"group": "famous", "query": "thriller", "type": "album", "expect": {"title": "Thriller", "artist": "Michael Jackson"}}
+{"group": "famous", "query": "ok computer", "type": "album", "expect": {"title": "OK Computer", "artist": "Radiohead"}}
+{"group": "browse", "query": "goldberg variations", "type": "album"}
+{"group": "browse", "query": "moonlight sonata", "type": "track"}
+{"group": "browse", "query": "four seasons", "type": "album"}
