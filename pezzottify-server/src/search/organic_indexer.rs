@@ -510,6 +510,7 @@ impl OrganicIndexer {
             name: name.to_string(),
             item_type,
             additional_text,
+            popularity: 0,
         });
 
         // Mark as indexed immediately to prevent duplicates

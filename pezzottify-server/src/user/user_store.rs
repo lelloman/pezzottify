@@ -4,8 +4,9 @@ use super::permissions::{Permission, PermissionGrant, UserRole};
 use super::settings::UserSetting;
 use super::sync_events::UserSyncSnapshot;
 use super::user_models::{
-    BandwidthSummary, BandwidthUsage, DailyListeningStats, LikedContentType, ListeningEvent,
-    ListeningSummary, TrackListeningStats, TrackPlayCount, UserListeningHistoryEntry, UserPlaylist,
+    BandwidthSummary, BandwidthUsage, DailyListeningStats, DailyTrackPlayCount, LikedContentType,
+    ListeningEvent, ListeningSummary, TrackListeningStats, TrackPlayCount,
+    UserListeningHistoryEntry, UserPlaylist,
 };
 use anyhow::Result;
 
@@ -282,6 +283,25 @@ pub trait UserListeningStore: Send + Sync {
         start_date: u32,
         end_date: u32,
     ) -> Result<Vec<TrackPlayCount>>;
+
+    /// Finished plays per track and day within a date range, for weighting
+    /// plays by age. The default treats every play as happening on
+    /// `end_date`.
+    fn get_daily_track_play_counts(
+        &self,
+        start_date: u32,
+        end_date: u32,
+    ) -> Result<Vec<DailyTrackPlayCount>> {
+        Ok(self
+            .get_all_track_play_counts(start_date, end_date)?
+            .into_iter()
+            .map(|count| DailyTrackPlayCount {
+                track_id: count.track_id,
+                date: end_date,
+                play_count: count.play_count,
+            })
+            .collect())
+    }
 
     /// Prunes listening events older than the specified number of days.
     /// Returns the number of events deleted.

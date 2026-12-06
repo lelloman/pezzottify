@@ -126,9 +126,16 @@ pub fn text_score(query: &str, candidate: &QuickCandidate, weights: &QuickRankWe
     PARTIAL * covered as f64 / query_words.len() as f64 - penalty
 }
 
+/// Highest score the default weights can produce: an exact title with
+/// maximal global and local popularity.
+pub const MAX_DEFAULT_SCORE: f64 = EXACT_TITLE + 1.2 + 1.0;
+
 pub fn score(query: &str, candidate: &QuickCandidate, weights: &QuickRankWeights) -> f64 {
-    text_score(query, candidate, weights)
-        + weights.popularity * f64::from(candidate.popularity.min(100)) / 100.0
+    text_score(query, candidate, weights) + popularity_score(candidate, weights)
+}
+
+fn popularity_score(candidate: &QuickCandidate, weights: &QuickRankWeights) -> f64 {
+    weights.popularity * f64::from(candidate.popularity.min(100)) / 100.0
         + weights.local_popularity * candidate.local_popularity.clamp(0.0, 1.0)
 }
 
@@ -138,10 +145,28 @@ pub fn rank(
     candidates: Vec<QuickCandidate>,
     weights: &QuickRankWeights,
 ) -> Vec<(QuickCandidate, f64)> {
-    let query = Fts5LevenshteinSearchVault::normalize_text(query);
+    rank_queries(&[(query, 0.0)], candidates, weights)
+}
+
+/// Like `rank`, but a candidate's text is matched against each query, minus
+/// that query's penalty, and the best match counts. Used to let a
+/// typo-corrected query score candidates, at a cost.
+pub fn rank_queries(
+    queries: &[(&str, f64)],
+    candidates: Vec<QuickCandidate>,
+    weights: &QuickRankWeights,
+) -> Vec<(QuickCandidate, f64)> {
+    let queries: Vec<(String, f64)> = queries
+        .iter()
+        .map(|(query, penalty)| (Fts5LevenshteinSearchVault::normalize_text(query), *penalty))
+        .collect();
     let mut best: HashMap<(HashedItemType, String), (QuickCandidate, f64)> = HashMap::new();
     for candidate in candidates {
-        let value = score(&query, &candidate, weights);
+        let text = queries
+            .iter()
+            .map(|(query, penalty)| text_score(query, &candidate, weights) - penalty)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let value = text + popularity_score(&candidate, weights);
         let key = (candidate.item_type, candidate.item_id.clone());
         match best.get(&key) {
             Some((_, existing)) if *existing >= value => {}

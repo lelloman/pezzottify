@@ -5,6 +5,7 @@ mod organic_indexer;
 pub mod quick_rank;
 mod relevance_filter;
 pub mod resolve;
+pub mod row_layout;
 mod search_vault;
 pub mod streaming;
 

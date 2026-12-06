@@ -1544,6 +1544,39 @@ mod tests {
     }
 
     #[test]
+    fn test_get_daily_track_play_counts() {
+        let (store, _temp_dir) = create_tmp_store();
+        let user_id = store.create_user("test_user").unwrap();
+        for (track, date, plays) in [
+            ("tra_001", 20241201, 2),
+            ("tra_001", 20241215, 1),
+            ("tra_002", 20241215, 3),
+            ("tra_002", 20250110, 4),
+        ] {
+            for _ in 0..plays {
+                let event = create_test_listening_event(user_id, track, date);
+                store.record_listening_event(event).unwrap();
+            }
+        }
+
+        let mut daily = store
+            .get_daily_track_play_counts(20241201, 20241231)
+            .unwrap()
+            .into_iter()
+            .map(|day| (day.track_id, day.date, day.play_count))
+            .collect::<Vec<_>>();
+        daily.sort();
+        assert_eq!(
+            daily,
+            vec![
+                ("tra_001".to_string(), 20241201, 2),
+                ("tra_001".to_string(), 20241215, 1),
+                ("tra_002".to_string(), 20241215, 3),
+            ]
+        );
+    }
+
+    #[test]
     fn test_get_all_track_play_counts_empty() {
         let (store, _temp_dir) = create_tmp_store();
         let _user_id = store.create_user("test_user").unwrap();

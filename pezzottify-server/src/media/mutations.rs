@@ -433,6 +433,7 @@ impl MediaManager {
                     .map(|a| format!("artist:{}", a.artist.name))
                     .chain(std::iter::once(format!("album:{}", resolved.album.name)))
                     .collect(),
+                popularity: resolved.track.popularity.clamp(0, 100) as u8,
             });
         } else {
             missing.push((record.media_id.clone(), HashedItemType::Track));
@@ -448,6 +449,7 @@ impl MediaManager {
                         .iter()
                         .map(|a| format!("artist:{}", a.name))
                         .collect(),
+                    popularity: album.album.popularity.clamp(0, 100) as u8,
                 });
             } else {
                 missing.push((album.album.id, HashedItemType::Album));
@@ -463,6 +465,7 @@ impl MediaManager {
                             .iter()
                             .map(|g| format!("extra:{g}"))
                             .collect(),
+                        popularity: artist.popularity.clamp(0, 100) as u8,
                     });
                 } else {
                     missing.push((artist.id, HashedItemType::Artist));

@@ -88,6 +88,16 @@ pub struct SearchIndexItem {
     /// Structured metadata entries (`artist:`, `album:`, `extra:`) used by the
     /// enriched lexical index. Display text remains in `name`.
     pub additional_text: Vec<String>,
+    /// Spotify popularity, 0..=100.
+    pub popularity: u8,
+}
+
+/// A page of browse results.
+#[derive(Debug, Clone, Default)]
+pub struct BrowsePage {
+    pub items: Vec<SearchResult>,
+    /// Opaque cursor for the next page; `None` when there are no more items.
+    pub next_cursor: Option<String>,
 }
 
 pub trait SearchVault: Send + Sync {
@@ -119,6 +129,32 @@ pub trait SearchVault: Send + Sync {
         self.search_with_availability(query, max_results, filter, available_only)
     }
 
+    /// One page of every item of `item_type` containing all words of
+    /// `query`, items with the words in their title first, most popular first
+    /// where the index knows popularity. Pass the previous page's
+    /// `next_cursor` to continue.
+    fn browse(
+        &self,
+        query: &str,
+        item_type: HashedItemType,
+        cursor: Option<&str>,
+        limit: usize,
+        available_only: bool,
+    ) -> anyhow::Result<BrowsePage> {
+        if cursor.is_some() {
+            return Ok(BrowsePage::default());
+        }
+        Ok(BrowsePage {
+            items: self.search_with_availability(
+                query,
+                limit,
+                Some(vec![item_type]),
+                available_only,
+            ),
+            next_cursor: None,
+        })
+    }
+
     /// Rebuild the entire search index from the catalog.
     ///
     /// This should be called when the catalog changes (e.g., when a batch is closed).
@@ -148,6 +184,11 @@ pub trait SearchVault: Send + Sync {
     ///   - `play_count`: Raw play count for analytics
     ///   - `normalized_score`: Score normalized 0.0-1.0 within each item type
     fn update_popularity(&self, items: &[(String, HashedItemType, u64, f64)]);
+
+    /// Like `update_popularity`, but items not in `items` lose their score.
+    fn replace_popularity(&self, items: &[(String, HashedItemType, u64, f64)]) {
+        self.update_popularity(items)
+    }
 
     /// Get statistics about the search index.
     fn get_stats(&self) -> SearchVaultStats;
@@ -353,6 +394,17 @@ impl<T: SearchVault + ?Sized> SearchVault for std::sync::Arc<T> {
         (**self).search_expanded_with_availability(query, max_results, filter, available_only)
     }
 
+    fn browse(
+        &self,
+        query: &str,
+        item_type: HashedItemType,
+        cursor: Option<&str>,
+        limit: usize,
+        available_only: bool,
+    ) -> anyhow::Result<BrowsePage> {
+        (**self).browse(query, item_type, cursor, limit, available_only)
+    }
+
     fn rebuild_index(&self) -> anyhow::Result<()> {
         (**self).rebuild_index()
     }
@@ -367,6 +419,10 @@ impl<T: SearchVault + ?Sized> SearchVault for std::sync::Arc<T> {
 
     fn update_popularity(&self, items: &[(String, HashedItemType, u64, f64)]) {
         (**self).update_popularity(items)
+    }
+
+    fn replace_popularity(&self, items: &[(String, HashedItemType, u64, f64)]) {
+        (**self).replace_popularity(items)
     }
 
     fn get_stats(&self) -> SearchVaultStats {
