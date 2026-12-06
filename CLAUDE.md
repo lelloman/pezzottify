@@ -168,6 +168,7 @@ The Android project uses a multi-module Gradle setup with modules: `app`, `ui`, 
   - `GET /image/{id}`, `GET /stream/{id}`
   - `GET /whatsnew`, `GET /popular`
   - `POST /search`: Full-text search (request body: `{ "query": "..." }`)
+  - `GET /search/browse?q=&type=track|album|artist&cursor=&limit=`: every item of one type containing all query words, title matches first, most popular first; pass `next_cursor` back for the next page
 - `/v1/user/*`: User data and preferences
   - `GET /liked/{content_type}`, `PUT|DELETE /liked/{content_type}/{id}`
   - `GET /playlists`, `GET /playlist/{id}`, `POST /playlist`

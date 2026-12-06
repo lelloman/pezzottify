@@ -371,6 +371,21 @@ export function mockPlugin() {
       );
     if (path === "/v1/content/search")
       return json(res, search(body.query || ""));
+    if (path === "/v1/content/search/browse") {
+      const type = url.searchParams.get("type") || "";
+      const limit = Number(url.searchParams.get("limit") || 50);
+      const offset = Number(
+        (url.searchParams.get("cursor") || "t:0").split(":")[1] || 0,
+      );
+      const matches = search(url.searchParams.get("q") || "").filter(
+        (x) => x.type.toLowerCase() === type,
+      );
+      const end = offset + limit;
+      return json(res, {
+        items: matches.slice(offset, end),
+        next_cursor: end < matches.length ? `t:${end}` : null,
+      });
+    }
     if (path === "/v1/content/search/stream") {
       res.writeHead(200, {
         "Content-Type": "text/event-stream",
