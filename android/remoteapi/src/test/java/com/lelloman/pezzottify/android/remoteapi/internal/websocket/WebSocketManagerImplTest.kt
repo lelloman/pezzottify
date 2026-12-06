@@ -12,6 +12,7 @@ import com.lelloman.pezzottify.android.logger.Logger
 import com.lelloman.pezzottify.android.logger.LoggerFactory
 import com.lelloman.pezzottify.android.remoteapi.internal.OkHttpClientFactory
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
@@ -412,6 +413,34 @@ class WebSocketManagerImplTest {
         advanceUntilIdle()
 
         assertThat(webSocketManager.connectionState.value).isEqualTo(ConnectionState.Connecting)
+    }
+
+    @Test
+    fun `connect does not refresh a token that is still valid`() = testScope.runTest {
+        val valid = com.lelloman.pezzottify.android.remoteapi.internal.jwtExpiringAt(
+            System.currentTimeMillis() / 1_000 + 600,
+        )
+        authStateFlow.value = loggedInState().copy(authToken = valid, refreshToken = "refresh-token")
+
+        webSocketManager.connect()
+        advanceUntilIdle()
+
+        coVerify(exactly = 0) { tokenRefresher.refreshTokens() }
+        assertThat(webSocketManager.connectionState.value).isEqualTo(ConnectionState.Connecting)
+    }
+
+    @Test
+    fun `connect refreshes a token about to expire`() = testScope.runTest {
+        val expiring = com.lelloman.pezzottify.android.remoteapi.internal.jwtExpiringAt(
+            System.currentTimeMillis() / 1_000 + 30,
+        )
+        authStateFlow.value = loggedInState().copy(authToken = expiring, refreshToken = "refresh-token")
+        coEvery { tokenRefresher.refreshTokens() } returns TokenRefresher.RefreshResult.Success("fresh")
+
+        webSocketManager.connect()
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { tokenRefresher.refreshTokens() }
     }
 
     @Test
