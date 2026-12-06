@@ -17,6 +17,7 @@ import com.lelloman.pezzottify.android.logger.Logger
 import com.lelloman.pezzottify.android.logger.LoggerFactory
 import com.lelloman.pezzottify.android.remoteapi.internal.OkHttpClientFactory
 import com.lelloman.pezzottify.android.remoteapi.internal.WakeGateInterceptor
+import com.lelloman.pezzottify.android.remoteapi.internal.isTokenFreshFor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -142,6 +143,14 @@ internal class WebSocketManagerImpl(
      * If a refresh token is available, proactively refreshes to avoid connection failures.
      */
     private suspend fun ensureFreshToken(authState: AuthState.LoggedIn): String? {
+        // Each refresh rotates the refresh token, and a response lost on the way to the phone
+        // costs the login. Reconnects are frequent (network changes, the server sleeping), so
+        // refresh only when the current token is about to expire.
+        val nowSeconds = System.currentTimeMillis() / 1_000
+        if (isTokenFreshFor(authState.authToken, TOKEN_REFRESH_MARGIN_SECONDS, nowSeconds)) {
+            logger.debug("Token still valid, connecting WebSocket without refreshing")
+            return authState.authToken
+        }
         // If we have a refresh token, proactively refresh to ensure fresh tokens
         if (authState.refreshToken != null) {
             logger.debug("Proactively refreshing token before WebSocket connect")
@@ -452,6 +461,9 @@ internal class WebSocketManagerImpl(
 
     companion object {
         private const val CLOSE_NORMAL = 1000
+
+        // Refresh before connecting only when the token expires sooner than this.
+        private const val TOKEN_REFRESH_MARGIN_SECONDS = 120L
         private const val MIN_BACKOFF_MS = 1000L
         private const val MAX_BACKOFF_MS = 30000L
         private const val BACKOFF_MULTIPLIER = 1.5

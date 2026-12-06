@@ -11,6 +11,7 @@ import com.lelloman.pezzottify.android.logger.LoggerFactory
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -81,25 +82,32 @@ internal class AuthStoreImpl(
         coroutineScope.launch {
             withContext(dispatcher) {
                 if (!initialized) {
-                    val state = try {
-                        val jsonState = sharedPrefs.getString(KEY_AUTH_STATE, null)
-                        if (jsonState != null) {
-                            Json.decodeFromString<AuthState.LoggedIn>(
-                                jsonState
-                            )
-                        } else {
-                            AuthState.LoggedOut
-                        }
-                    } catch (e: Exception) {
-                        logger.warn("Error reading auth state, defaulting to LoggedOut", e)
-                        AuthState.LoggedOut
-                    } finally {
-                        initialized = true
-                    }
+                    val state = readStoredAuthState()
+                    initialized = true
                     mutableAuthStateFlow.value = state
                 }
             }
         }
+    }
+
+    // A read can fail transiently (e.g. the Keystore not ready right after boot). Falling back
+    // to LoggedOut at once would send a signed-in user to the login screen, so retry first.
+    private suspend fun readStoredAuthState(): AuthState {
+        repeat(READ_ATTEMPTS) { attempt ->
+            try {
+                val jsonState = sharedPrefs.getString(KEY_AUTH_STATE, null)
+                    ?: return AuthState.LoggedOut
+                return Json.decodeFromString<AuthState.LoggedIn>(jsonState)
+            } catch (e: Exception) {
+                if (attempt == READ_ATTEMPTS - 1) {
+                    logger.warn("Error reading auth state, defaulting to LoggedOut", e)
+                } else {
+                    logger.warn("Error reading auth state, retrying", e)
+                    delay(READ_RETRY_DELAY_MS)
+                }
+            }
+        }
+        return AuthState.LoggedOut
     }
 
     override fun getLastUsedHandle(): String? =
@@ -118,6 +126,8 @@ internal class AuthStoreImpl(
         private const val KEY_AUTH_STATE = "AuthState"
         private const val KEY_LAST_USED_HANDLE = "LastUsedHandle"
         private const val MASTER_KEY_ALIAS = "AuthStoreMasterKeyAlias"
+        private const val READ_ATTEMPTS = 3
+        private const val READ_RETRY_DELAY_MS = 500L
 
         // Only called once the Keystore probe passed: the encrypted file and its master key are out
         // of sync (e.g. after a reinstall restored the file), so both are dropped and recreated.

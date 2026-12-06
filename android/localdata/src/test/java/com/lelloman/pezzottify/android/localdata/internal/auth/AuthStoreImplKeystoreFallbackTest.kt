@@ -54,4 +54,30 @@ class AuthStoreImplKeystoreFallbackTest {
         assertThat(second.getLastUsedHandle()).isEqualTo("user")
         assertThat(second.getAuthState().value).isEqualTo(AuthState.LoggedOut)
     }
+
+    @Test
+    fun `stored login survives a restart and an unreadable one ends logged out`() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val loggedIn = AuthState.LoggedIn(
+            userHandle = "user",
+            authToken = "token",
+            refreshToken = "refresh",
+            remoteUrl = "https://example.test",
+        )
+        AuthStoreImpl(context, this, loggerFactory, dispatcher, keystoreFallback())
+            .storeAuthState(loggedIn)
+        val restarted = AuthStoreImpl(context, this, loggerFactory, dispatcher, keystoreFallback())
+        restarted.initialize()
+        advanceUntilIdle()
+        assertThat(restarted.getAuthState().value).isEqualTo(loggedIn)
+
+        context.getSharedPreferences(
+            SecurePreferencesFactory.plainName(AuthStoreImpl.SHARED_PREF_FILE_NAME),
+            Context.MODE_PRIVATE,
+        ).edit().putString("AuthState", "{not json").commit()
+        val corrupted = AuthStoreImpl(context, this, loggerFactory, dispatcher, keystoreFallback())
+        corrupted.initialize()
+        advanceUntilIdle()
+        assertThat(corrupted.getAuthState().value).isEqualTo(AuthState.LoggedOut)
+    }
 }
