@@ -21,6 +21,8 @@ use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
+mod prototype;
+
 #[derive(Debug, Parser)]
 #[command(about = "Measure search ranking quality against an existing index")]
 struct Args {
@@ -49,6 +51,24 @@ struct Args {
     /// Only run the first N cases of each file.
     #[arg(long)]
     max_cases: Option<usize>,
+
+    /// Which ranking to measure.
+    #[arg(long, value_enum, default_value_t = Ranker::Current)]
+    ranker: Ranker,
+
+    /// Prototype only: most matches read per query expression.
+    #[arg(long, default_value_t = 50_000)]
+    prototype_match_cap: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Ranker {
+    /// The search the server runs today.
+    Current,
+    /// Popularity-gathered candidates scored by `quick_rank`. Reads
+    /// popularity from the catalog per match, so it is slow; it measures
+    /// ranking quality, not speed.
+    Prototype,
 }
 
 #[derive(Debug, Deserialize)]
@@ -239,24 +259,37 @@ fn main() -> Result<()> {
             };
 
             let started = Instant::now();
-            let results = vault.search_expanded(&case.query, limit, None);
+            let results: Vec<(HashedItemType, String)> = match args.ranker {
+                Ranker::Current => vault
+                    .search_expanded(&case.query, limit, None)
+                    .into_iter()
+                    .map(|result| (result.item_type, result.item_id))
+                    .collect(),
+                Ranker::Prototype => prototype::search(
+                    &index,
+                    &catalog.conn,
+                    &case.query,
+                    limit,
+                    args.prototype_match_cap,
+                )?,
+            };
             let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
 
             let mut rank = None;
             let mut type_rank = None;
             let mut top = Vec::new();
             let mut seen_of_type = 0;
-            for (position, result) in results.iter().enumerate() {
-                let (name, artists) = catalog.describe(result.item_type, &result.item_id)?;
+            for (position, (result_type, result_id)) in results.iter().enumerate() {
+                let (name, artists) = catalog.describe(*result_type, result_id)?;
                 if top.len() < 5 {
                     top.push(format!(
                         "{:?} {} — {}",
-                        result.item_type,
+                        result_type,
                         name,
                         artists.join(", ")
                     ));
                 }
-                if result.item_type != wanted_type {
+                if *result_type != wanted_type {
                     continue;
                 }
                 seen_of_type += 1;

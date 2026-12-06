@@ -1167,7 +1167,9 @@ impl Fts5LevenshteinSearchVault {
         Ok(vocabulary)
     }
 
-    fn normalize_text(text: &str) -> String {
+    /// Lowercase, fold accents, and collapse non-alphanumerics to single
+    /// spaces: the form every indexed column is stored in.
+    pub fn normalize_text(text: &str) -> String {
         fn fold(character: char) -> char {
             match character {
                 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
