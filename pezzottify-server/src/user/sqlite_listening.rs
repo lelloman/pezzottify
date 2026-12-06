@@ -427,6 +427,35 @@ impl UserListeningStore for SqliteUserStore {
         Ok(counts)
     }
 
+    fn get_daily_track_play_counts(
+        &self,
+        start_date: u32,
+        end_date: u32,
+    ) -> Result<Vec<DailyTrackPlayCount>> {
+        let start = Instant::now();
+        let conn = self.conn.lock().unwrap();
+
+        let mut stmt = conn.prepare(&format!(
+            "SELECT track_id, date, COUNT(*) as play_count
+             FROM {} WHERE date >= ?1 AND date <= ?2 AND ended_at IS NOT NULL
+             GROUP BY track_id, date",
+            LISTENING_EVENTS_TABLE_V_6.name
+        ))?;
+
+        let counts = stmt
+            .query_map(params![start_date, end_date], |row| {
+                Ok(DailyTrackPlayCount {
+                    track_id: row.get(0)?,
+                    date: row.get(1)?,
+                    play_count: row.get::<_, i64>(2)? as u64,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        record_db_query("get_daily_track_play_counts", start.elapsed());
+        Ok(counts)
+    }
+
     fn prune_listening_events(&self, older_than_days: u32) -> Result<usize> {
         let start = Instant::now();
         let conn = self.conn.lock().unwrap();

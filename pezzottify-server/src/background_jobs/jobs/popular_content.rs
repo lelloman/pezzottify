@@ -3,15 +3,18 @@
 //! This job periodically computes popular albums and artists based on
 //! listening data and caches the results in UserManager for fast retrieval.
 //!
-//! ## Composite Popularity Scoring
+//! ## Local popularity for search
 //!
-//! The job computes a composite popularity score from three data sources:
-//! 1. **Listening data** (70% weight) - Based on actual play counts from users
-//! 2. **Impression data** (25% weight) - Based on page views (artist/album/track screens)
-//! 3. **Spotify popularity** (5% weight) - Static fallback from imported Spotify metadata
+//! Every item our users played or viewed gets a score from 0 to 1, from:
+//! 1. **Listening** (75% weight): finished plays over the last year, each
+//!    play's weight halving every 90 days;
+//! 2. **Impressions** (25% weight): artist, album and track page views.
 //!
-//! When a data source has no values for an item, its weight is redistributed
-//! to the remaining sources proportionally.
+//! Each source is scaled against the highest value of the same item type, so
+//! tracks are not dwarfed by artists (whose plays sum over all their tracks).
+//! When an item has no value for a source, its weight goes to the other.
+//! Spotify popularity is not part of it: the search index carries it already.
+//! Each run replaces all scores, so items nobody plays any more drop out.
 
 use crate::background_jobs::{
     context::JobContext,
@@ -21,7 +24,6 @@ use crate::background_jobs::{
     },
     JobAuditLogger,
 };
-use crate::catalog_store::SearchableContentType;
 use crate::config::PopularContentJobSettings;
 use crate::db_executor::DbPriority;
 use crate::search::HashedItemType;
@@ -30,10 +32,13 @@ use std::collections::HashMap;
 use std::time::Duration;
 use tracing::{debug, info};
 
-/// Weights for composite popularity scoring.
-const LISTENING_WEIGHT: f64 = 0.70;
+/// Weights for local search popularity.
+const LISTENING_WEIGHT: f64 = 0.75;
 const IMPRESSION_WEIGHT: f64 = 0.25;
-const SPOTIFY_WEIGHT: f64 = 0.05;
+/// Plays older than this do not count towards search popularity.
+const SEARCH_LISTENING_LOOKBACK_DAYS: i64 = 365;
+/// A play's weight halves every this many days.
+const SEARCH_LISTENING_HALF_LIFE_DAYS: f64 = 90.0;
 
 /// Background job that pre-computes popular content.
 ///
@@ -116,56 +121,181 @@ impl PopularContentJob {
         cutoff.format("%Y%m%d").to_string().parse().unwrap_or(0)
     }
 
-    /// Compute composite score from individual normalized scores.
-    ///
-    /// Weight redistribution: if a score is None, its weight is redistributed
-    /// to the other sources proportionally.
-    fn compute_composite_score(
-        listening_score: Option<f64>,
-        impression_score: Option<f64>,
-        spotify_score: Option<f64>,
-    ) -> f64 {
-        // Calculate available weight
-        let avail_listening = listening_score.is_some();
-        let avail_impression = impression_score.is_some();
-        let avail_spotify = spotify_score.is_some();
+    /// Weight of a play on `date` (YYYYMMDD), seen from `today`.
+    fn play_weight(date: u32, today: chrono::NaiveDate) -> f64 {
+        let Some(played) = chrono::NaiveDate::parse_from_str(&date.to_string(), "%Y%m%d").ok()
+        else {
+            return 0.0;
+        };
+        let age_days = (today - played).num_days().max(0) as f64;
+        0.5f64.powf(age_days / SEARCH_LISTENING_HALF_LIFE_DAYS)
+    }
 
-        // Base weights for available sources
-        let w_listening = if avail_listening {
+    /// Combine normalized listening and impression scores. A missing source's
+    /// weight goes to the other one.
+    fn compute_local_score(listening_score: Option<f64>, impression_score: Option<f64>) -> f64 {
+        let w_listening = if listening_score.is_some() {
             LISTENING_WEIGHT
         } else {
             0.0
         };
-        let w_impression = if avail_impression {
+        let w_impression = if impression_score.is_some() {
             IMPRESSION_WEIGHT
         } else {
             0.0
         };
-        let w_spotify = if avail_spotify { SPOTIFY_WEIGHT } else { 0.0 };
-
-        let total_weight = w_listening + w_impression + w_spotify;
-
-        if total_weight == 0.0 {
+        let total = w_listening + w_impression;
+        if total == 0.0 {
             return 0.0;
         }
+        (listening_score.unwrap_or(0.0) * w_listening
+            + impression_score.unwrap_or(0.0) * w_impression)
+            / total
+    }
 
-        // Normalize weights to sum to 1.0
-        let w_listening = w_listening / total_weight;
-        let w_impression = w_impression / total_weight;
-        let w_spotify = w_spotify / total_weight;
+    /// Score every played or viewed item, each type on its own scale.
+    ///
+    /// `plays` holds decayed play totals per item; `impressions` raw view
+    /// counts. Returns (id, type, plays + views rounded, score).
+    fn local_popularity_items(
+        plays: &HashMap<(String, HashedItemType), f64>,
+        impressions: &HashMap<(String, HashedItemType), u64>,
+    ) -> Vec<(String, HashedItemType, u64, f64)> {
+        let mut max_plays: HashMap<HashedItemType, f64> = HashMap::new();
+        for ((_, item_type), value) in plays {
+            let max = max_plays.entry(*item_type).or_insert(0.0);
+            *max = max.max(*value);
+        }
+        let mut max_impressions: HashMap<HashedItemType, u64> = HashMap::new();
+        for ((_, item_type), value) in impressions {
+            let max = max_impressions.entry(*item_type).or_insert(0);
+            *max = (*max).max(*value);
+        }
+        let keys: std::collections::BTreeSet<(String, HashedItemType)> =
+            plays.keys().chain(impressions.keys()).cloned().collect();
+        keys.into_iter()
+            .map(|key| {
+                let item_type = key.1;
+                let played = plays.get(&key).copied().unwrap_or(0.0);
+                let viewed = impressions.get(&key).copied().unwrap_or(0);
+                let listening = (played > 0.0).then(|| {
+                    played
+                        / max_plays
+                            .get(&item_type)
+                            .copied()
+                            .unwrap_or(1.0)
+                            .max(f64::EPSILON)
+                });
+                let impression = (viewed > 0).then(|| {
+                    viewed as f64
+                        / max_impressions.get(&item_type).copied().unwrap_or(1).max(1) as f64
+                });
+                let score = Self::compute_local_score(listening, impression);
+                (key.0, item_type, played.round() as u64 + viewed, score)
+            })
+            .collect()
+    }
 
-        let mut score = 0.0;
-        if let Some(s) = listening_score {
-            score += s * w_listening;
-        }
-        if let Some(s) = impression_score {
-            score += s * w_impression;
-        }
-        if let Some(s) = spotify_score {
-            score += s * w_spotify;
+    /// Recompute and replace the search popularity of every played or viewed
+    /// item, then prune old impressions. Returns how many items were scored.
+    fn update_search_popularity(&self, ctx: &JobContext) -> Result<usize, JobError> {
+        use chrono::{Duration as ChronoDuration, Local};
+        let Some(search_db) = &ctx.search_db else {
+            return Ok(0);
+        };
+        let today = Local::now().date_naive();
+        let start = today - ChronoDuration::days(SEARCH_LISTENING_LOOKBACK_DAYS);
+        let start_date: u32 = start.format("%Y%m%d").to_string().parse().unwrap_or(0);
+        let end_date: u32 = today.format("%Y%m%d").to_string().parse().unwrap_or(0);
+
+        let daily = ctx
+            .user_db
+            .run_blocking(DbPriority::Background, move |store| {
+                store.get_daily_track_play_counts(start_date, end_date)
+            })
+            .map_err(|e| {
+                JobError::ExecutionFailed(format!("Failed to get daily play counts: {e}"))
+            })?;
+        let mut track_plays: HashMap<String, f64> = HashMap::new();
+        for day in &daily {
+            *track_plays.entry(day.track_id.clone()).or_insert(0.0) +=
+                day.play_count as f64 * Self::play_weight(day.date, today);
         }
 
-        score
+        if ctx.is_cancelled() {
+            return Err(JobError::Cancelled);
+        }
+
+        // Credit each track's plays to its album and its artists.
+        let track_ids: Vec<String> = track_plays.keys().cloned().collect();
+        let owners = ctx
+            .catalog_db
+            .run_blocking(DbPriority::Background, move |store| {
+                Ok(track_ids
+                    .into_iter()
+                    .map(|track_id| {
+                        let album = store.get_track_album_id(&track_id);
+                        let artists: Vec<String> = store
+                            .get_resolved_track_json(&track_id)
+                            .ok()
+                            .flatten()
+                            .and_then(|json| {
+                                json.get("artists").and_then(|a| a.as_array()).cloned()
+                            })
+                            .unwrap_or_default()
+                            .iter()
+                            .filter_map(|artist| {
+                                artist
+                                    .get("artist")
+                                    .and_then(|a| a.get("id"))
+                                    .and_then(|id| id.as_str())
+                                    .map(str::to_string)
+                            })
+                            .collect();
+                        (track_id, album, artists)
+                    })
+                    .collect::<Vec<_>>())
+            })
+            .map_err(|e| JobError::ExecutionFailed(e.to_string()))?;
+        let mut plays: HashMap<(String, HashedItemType), f64> = HashMap::new();
+        for (track_id, album, artists) in owners {
+            let value = track_plays.get(&track_id).copied().unwrap_or(0.0);
+            if let Some(album) = album {
+                *plays.entry((album, HashedItemType::Album)).or_insert(0.0) += value;
+            }
+            for artist in artists {
+                *plays.entry((artist, HashedItemType::Artist)).or_insert(0.0) += value;
+            }
+            *plays
+                .entry((track_id, HashedItemType::Track))
+                .or_insert(0.0) += value;
+        }
+
+        let impression_min_date = self.compute_impression_min_date();
+        let impressions = search_db
+            .run_blocking(DbPriority::Background, move |search_vault| {
+                Ok(search_vault.get_impression_totals(impression_min_date))
+            })
+            .map_err(|e| JobError::ExecutionFailed(e.to_string()))?;
+
+        if ctx.is_cancelled() {
+            return Err(JobError::Cancelled);
+        }
+
+        let items = Self::local_popularity_items(&plays, &impressions);
+        let scored = items.len();
+        let prune_date = self.compute_impression_prune_date();
+        let pruned = search_db
+            .run_blocking(DbPriority::Background, move |search_vault| {
+                search_vault.replace_popularity(&items);
+                Ok(search_vault.prune_impressions(prune_date))
+            })
+            .map_err(|e| JobError::ExecutionFailed(e.to_string()))?;
+        info!(
+            scored,
+            pruned, "Replaced search popularity; pruned old impressions"
+        );
+        Ok(scored)
     }
 }
 
@@ -230,6 +360,17 @@ impl BackgroundJob for PopularContentJob {
             "artists_limit": self.artists_limit,
             "lookback_days": self.lookback_days,
         })));
+
+        // Search popularity has its own, longer window, so it is updated
+        // even when the home page lists below have no recent plays.
+        let search_items_scored = match self.update_search_popularity(ctx) {
+            Ok(scored) => scored,
+            Err(JobError::Cancelled) => return Err(JobError::Cancelled),
+            Err(error) => {
+                audit.log_failed(&error.to_string(), None);
+                return Err(error);
+            }
+        };
 
         // =====================================================================
         // Compute popular albums from top tracks
@@ -469,149 +610,11 @@ impl BackgroundJob for PopularContentJob {
             popular_artists.len()
         );
 
-        // =====================================================================
-        // Update search vault with composite popularity scores for ranking boost
-        // =====================================================================
-        if let Some(search_db) = &ctx.search_db {
-            // Gather all unique items from listening data
-            let mut all_items: HashMap<(String, HashedItemType), u64> = HashMap::new();
-
-            // Tracks
-            for track in &top_tracks {
-                all_items.insert(
-                    (track.track_id.clone(), HashedItemType::Track),
-                    track.play_count,
-                );
-            }
-
-            // Albums
-            for (album_id, play_count) in &top_album_ids {
-                all_items.insert((album_id.clone(), HashedItemType::Album), *play_count);
-            }
-
-            // Artists
-            for (artist_id, play_count) in &top_artist_ids {
-                all_items.insert((artist_id.clone(), HashedItemType::Artist), *play_count);
-            }
-
-            // Get impression data
-            let impression_min_date = self.compute_impression_min_date();
-            let impression_totals = search_db
-                .run_blocking(DbPriority::Background, move |search_vault| {
-                    Ok(search_vault.get_impression_totals(impression_min_date))
-                })
-                .map_err(|e| JobError::ExecutionFailed(e.to_string()))?;
-
-            // Add items that have impressions but no listening data
-            for (item_id, item_type) in impression_totals.keys() {
-                let hashed_type = match item_type {
-                    HashedItemType::Artist => HashedItemType::Artist,
-                    HashedItemType::Album => HashedItemType::Album,
-                    HashedItemType::Track => HashedItemType::Track,
-                };
-                all_items.entry((item_id.clone(), hashed_type)).or_insert(0);
-            }
-
-            if ctx.is_cancelled() {
-                return Err(JobError::Cancelled);
-            }
-
-            // Convert HashedItemType to SearchableContentType for catalog query
-            let catalog_items: Vec<(String, SearchableContentType)> = all_items
-                .keys()
-                .map(|(id, item_type)| {
-                    let content_type = match item_type {
-                        HashedItemType::Artist => SearchableContentType::Artist,
-                        HashedItemType::Album => SearchableContentType::Album,
-                        HashedItemType::Track => SearchableContentType::Track,
-                    };
-                    (id.clone(), content_type)
-                })
-                .collect();
-
-            // Get Spotify popularity scores from catalog
-            let spotify_scores = ctx
-                .catalog_db
-                .run_blocking(DbPriority::Background, move |store| {
-                    store.get_items_popularity(&catalog_items)
-                })
-                .unwrap_or_default();
-
-            // Calculate max values for normalization
-            let max_listening = all_items.values().copied().max().unwrap_or(1).max(1) as f64;
-            let max_impression = impression_totals
-                .values()
-                .copied()
-                .max()
-                .unwrap_or(1)
-                .max(1) as f64;
-            let max_spotify = 100.0; // Spotify scores are 0-100
-
-            // Compute composite scores
-            let mut popularity_items = Vec::new();
-            for ((item_id, item_type), play_count) in &all_items {
-                // Normalized listening score
-                let listening_score = if *play_count > 0 {
-                    Some(*play_count as f64 / max_listening)
-                } else {
-                    None
-                };
-
-                // Normalized impression score
-                let impression_count = impression_totals
-                    .get(&(item_id.clone(), *item_type))
-                    .copied()
-                    .unwrap_or(0);
-                let impression_score = if impression_count > 0 {
-                    Some(impression_count as f64 / max_impression)
-                } else {
-                    None
-                };
-
-                // Normalized Spotify score
-                let content_type = match item_type {
-                    HashedItemType::Artist => SearchableContentType::Artist,
-                    HashedItemType::Album => SearchableContentType::Album,
-                    HashedItemType::Track => SearchableContentType::Track,
-                };
-                let spotify_pop = spotify_scores
-                    .get(&(item_id.clone(), content_type))
-                    .copied();
-                let spotify_score = spotify_pop.map(|s| s as f64 / max_spotify);
-
-                // Compute composite score with weight redistribution
-                let composite =
-                    Self::compute_composite_score(listening_score, impression_score, spotify_score);
-
-                popularity_items.push((
-                    item_id.clone(),
-                    *item_type,
-                    play_count + impression_count,
-                    composite,
-                ));
-            }
-
-            // Prune old impression data
-            let prune_date = self.compute_impression_prune_date();
-            let updated_count = popularity_items.len();
-            let pruned_count = search_db
-                .run_blocking(DbPriority::Background, move |search_vault| {
-                    search_vault.update_popularity(&popularity_items);
-                    Ok(search_vault.prune_impressions(prune_date))
-                })
-                .map_err(|e| JobError::ExecutionFailed(e.to_string()))?;
-
-            debug!(
-                "Updated search popularity for {} items (composite scoring); pruned {} old impressions",
-                updated_count,
-                pruned_count
-            );
-        }
-
         audit.log_completed(Some(serde_json::json!({
             "albums_count": popular_albums.len(),
             "artists_count": popular_artists.len(),
             "tracks_analyzed": all_track_counts.len(),
+            "search_items_scored": search_items_scored,
         })));
 
         Ok(())
@@ -716,49 +719,54 @@ mod tests {
     }
 
     #[test]
-    fn test_composite_score_all_sources() {
-        // All three sources available
-        let score = PopularContentJob::compute_composite_score(
-            Some(1.0), // max listening
-            Some(1.0), // max impression
-            Some(1.0), // max spotify
-        );
-        // Should be: 0.70 * 1.0 + 0.25 * 1.0 + 0.05 * 1.0 = 1.0
-        assert!((score - 1.0).abs() < 0.001);
+    fn local_score_redistributes_missing_sources() {
+        let both = PopularContentJob::compute_local_score(Some(1.0), Some(1.0));
+        assert!((both - 1.0).abs() < 1e-9);
+        let half = PopularContentJob::compute_local_score(Some(0.5), Some(0.5));
+        assert!((half - 0.5).abs() < 1e-9);
+        let listening = PopularContentJob::compute_local_score(Some(0.4), None);
+        assert!((listening - 0.4).abs() < 1e-9);
+        let viewed = PopularContentJob::compute_local_score(None, Some(0.8));
+        assert!((viewed - 0.8).abs() < 1e-9);
+        assert_eq!(PopularContentJob::compute_local_score(None, None), 0.0);
     }
 
     #[test]
-    fn test_composite_score_only_listening() {
-        // Only listening data
-        let score = PopularContentJob::compute_composite_score(Some(0.5), None, None);
-        // Weight is redistributed: 0.5 * 1.0 = 0.5
-        assert!((score - 0.5).abs() < 0.001);
+    fn play_weight_halves_every_ninety_days() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let weight = |date| PopularContentJob::play_weight(date, today);
+        assert!((weight(20261206) - 1.0).abs() < 1e-9);
+        assert!((weight(20260907) - 0.5).abs() < 1e-9);
+        assert!((weight(20260609) - 0.25).abs() < 1e-9);
+        assert_eq!(weight(20261207), 1.0, "future dates count fully");
+        assert_eq!(weight(1), 0.0, "unparseable dates count nothing");
     }
 
     #[test]
-    fn test_composite_score_listening_and_spotify() {
-        // Listening + Spotify (no impressions)
-        let score = PopularContentJob::compute_composite_score(Some(1.0), None, Some(1.0));
-        // Weights normalized: listening gets 0.70/(0.70+0.05) = 0.933, spotify gets 0.067
-        // Score = 1.0 * 0.933 + 1.0 * 0.067 = 1.0
-        assert!((score - 1.0).abs() < 0.001);
-    }
-
-    #[test]
-    fn test_composite_score_no_sources() {
-        let score = PopularContentJob::compute_composite_score(None, None, None);
-        assert_eq!(score, 0.0);
-    }
-
-    #[test]
-    fn test_composite_score_partial_values() {
-        // Half values across all sources
-        let score = PopularContentJob::compute_composite_score(
-            Some(0.5), // half listening
-            Some(0.5), // half impression
-            Some(0.5), // half spotify
-        );
-        // Should be: 0.70 * 0.5 + 0.25 * 0.5 + 0.05 * 0.5 = 0.5
-        assert!((score - 0.5).abs() < 0.001);
+    fn local_popularity_scales_each_type_separately() {
+        let plays = HashMap::from([
+            (("track_a".to_string(), HashedItemType::Track), 4.0),
+            (("track_b".to_string(), HashedItemType::Track), 1.0),
+            (("artist".to_string(), HashedItemType::Artist), 50.0),
+        ]);
+        let impressions = HashMap::from([
+            (("album".to_string(), HashedItemType::Album), 3),
+            (("track_b".to_string(), HashedItemType::Track), 10),
+        ]);
+        let items: HashMap<_, _> = PopularContentJob::local_popularity_items(&plays, &impressions)
+            .into_iter()
+            .map(|(id, item_type, count, score)| ((id, item_type), (count, score)))
+            .collect();
+        assert_eq!(items.len(), 4);
+        let score = |id: &str, item_type| items[&(id.to_string(), item_type)].1;
+        // The artist's 50 plays do not shrink the tracks' scale.
+        assert!((score("track_a", HashedItemType::Track) - 1.0).abs() < 1e-9);
+        assert!((score("artist", HashedItemType::Artist) - 1.0).abs() < 1e-9);
+        // track_b: a quarter of the top track's plays, the most views.
+        let expected_b = 0.75 * 0.25 + 0.25 * 1.0;
+        assert!((score("track_b", HashedItemType::Track) - expected_b).abs() < 1e-9);
+        // Viewed only.
+        assert!((score("album", HashedItemType::Album) - 1.0).abs() < 1e-9);
+        assert_eq!(items[&("track_b".to_string(), HashedItemType::Track)].0, 11);
     }
 }

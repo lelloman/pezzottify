@@ -10,6 +10,7 @@
         :streamingSections="streamingSections"
         :isStreamingLoading="isStreamingLoading"
         :searchError="searchError"
+        :excludeUnavailable="shouldExcludeUnavailable"
       />
       <Track v-else-if="trackId" :key="'track-' + trackId" :trackId="trackId" />
       <Work v-else-if="workId" :key="'work-' + workId" :workId="workId" />

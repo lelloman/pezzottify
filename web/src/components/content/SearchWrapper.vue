@@ -1,6 +1,8 @@
 <template>
   <div class="searchPage">
     <SearchOverview
+      :query="query"
+      :excludeUnavailable="excludeUnavailable"
       :items="overviewItems"
       :primary="primaryResult"
       :loading="isStreamingLoading"
@@ -54,6 +56,7 @@ const props = defineProps({
   },
   isStreamingLoading: Boolean,
   searchError: Boolean,
+  excludeUnavailable: Boolean,
 });
 
 const primaryResult = computed(() =>

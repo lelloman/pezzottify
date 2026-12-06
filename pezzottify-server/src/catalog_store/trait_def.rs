@@ -668,6 +668,8 @@ pub struct SearchableItem {
     pub additional_text: Vec<String>,
     /// Whether this item is available (has audio content)
     pub is_available: bool,
+    /// Spotify popularity, 0..=100.
+    pub popularity: u8,
 }
 
 /// Type of searchable content.

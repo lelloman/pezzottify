@@ -11,8 +11,9 @@ use crate::user::device::{
 };
 use crate::user::permissions::UserRole;
 use crate::user::user_models::{
-    BandwidthSummary, BandwidthUsage, CategoryBandwidth, DailyListeningStats, ListeningEvent,
-    ListeningSummary, TrackListeningStats, TrackPlayCount, UserListeningHistoryEntry,
+    BandwidthSummary, BandwidthUsage, CategoryBandwidth, DailyListeningStats, DailyTrackPlayCount,
+    ListeningEvent, ListeningSummary, TrackListeningStats, TrackPlayCount,
+    UserListeningHistoryEntry,
 };
 use crate::user::user_store::{UserBandwidthStore, UserListeningStore, UserSettingsStore};
 use crate::user::*;

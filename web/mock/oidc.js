@@ -9,6 +9,8 @@ export const getLastUsername = () => "design-demo";
 export const storeLastUsername = () => {};
 export const clearStorage = async () => {};
 export const logout = async () => {};
+export const getDeviceName = () => "Design demo browser";
+export const getOrCreateDeviceId = () => "design-demo-device";
 export const handleCallback = async () => ({
   profile: { preferred_username: "design-demo" },
 });

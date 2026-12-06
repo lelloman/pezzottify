@@ -149,6 +149,15 @@ pub struct TrackPlayCount {
     pub play_count: u64,
 }
 
+/// Finished plays of one track on one day.
+#[derive(Debug, Clone)]
+pub struct DailyTrackPlayCount {
+    pub track_id: String,
+    /// YYYYMMDD
+    pub date: u32,
+    pub play_count: u64,
+}
+
 /// Entry in a user's listening history
 #[derive(Serialize, Debug, Clone)]
 pub struct UserListeningHistoryEntry {

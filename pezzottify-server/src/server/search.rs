@@ -456,10 +456,93 @@ async fn streaming_search(
         .into_response()
 }
 
+// =============================================================================
+// Browse: every match of one type, paged
+// =============================================================================
+
+#[derive(Deserialize)]
+struct BrowseQuery {
+    q: String,
+    #[serde(rename = "type")]
+    item_type: SearchFilter,
+    /// `next_cursor` from the previous page.
+    cursor: Option<String>,
+    /// Items per page (default 50, at most 100).
+    limit: Option<usize>,
+    #[serde(default)]
+    exclude_unavailable: bool,
+}
+
+#[derive(Serialize)]
+struct BrowseResponse {
+    items: Vec<ResolvedSearchResult>,
+    next_cursor: Option<String>,
+}
+
+fn valid_browse_cursor(cursor: &str) -> bool {
+    cursor
+        .split_once(':')
+        .is_some_and(|(phase, rowid)| matches!(phase, "t" | "r") && rowid.parse::<i64>().is_ok())
+}
+
+async fn browse_search(
+    Extract(_session): Extract<Session>,
+    State(server_state): State<ServerState>,
+    Query(params): Query<BrowseQuery>,
+) -> Response {
+    let limit = params.limit.unwrap_or(50).clamp(1, 100);
+    if params
+        .cursor
+        .as_deref()
+        .is_some_and(|cursor| !valid_browse_cursor(cursor))
+    {
+        return ApiError::bad_request("invalid_cursor", "Invalid browse cursor").into_response();
+    }
+    let item_type = match params.item_type {
+        SearchFilter::Album => HashedItemType::Album,
+        SearchFilter::Artist => HashedItemType::Artist,
+        SearchFilter::Track => HashedItemType::Track,
+    };
+    let query = params.q;
+    let cursor = params.cursor;
+    let available_only = params.exclude_unavailable;
+    let page = match server_state
+        .database
+        .search_read
+        .run(DbPriority::Interactive, move |search_vault| {
+            search_vault.browse(&query, item_type, cursor.as_deref(), limit, available_only)
+        })
+        .await
+    {
+        Ok(page) => page,
+        Err(err) => return ApiError::from(err).into_response(),
+    };
+    let next_cursor = page.next_cursor;
+    let results = page.items;
+    let items = match server_state
+        .database
+        .catalog_read
+        .run(DbPriority::Interactive, move |catalog_store| {
+            Ok(results
+                .iter()
+                .filter_map(|result| {
+                    resolve::resolve_to_result(catalog_store, &result.item_id, result.item_type)
+                })
+                .collect::<Vec<_>>())
+        })
+        .await
+    {
+        Ok(items) => items,
+        Err(err) => return ApiError::from(err).into_response(),
+    };
+    Json(BrowseResponse { items, next_cursor }).into_response()
+}
+
 pub fn make_search_routes(state: ServerState) -> Router {
     Router::new()
         .route("/search", post(search))
         .route("/search/stream", get(streaming_search))
+        .route("/search/browse", get(browse_search))
         .with_state(state)
 }
 

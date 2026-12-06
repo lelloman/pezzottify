@@ -730,3 +730,53 @@ async fn test_streaming_search_wire_contract_and_reconnect_header() {
         assert!(done["total_time_ms"].is_u64());
     }
 }
+
+// =============================================================================
+// Browse
+// =============================================================================
+
+#[tokio::test]
+async fn test_browse_wire_contract() {
+    // The e2e server's search index is a mock that finds nothing; paging and
+    // ordering are covered by the vault's unit tests.
+    let server = TestServer::spawn().await;
+    let client = TestClient::authenticated(server.base_url.clone()).await;
+    let url = format!("{}/v1/content/search/browse", server.base_url);
+
+    let response = client
+        .client
+        .get(&url)
+        .query(&[("q", "track"), ("type", "album"), ("limit", "500")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let page: serde_json::Value = response.json().await.unwrap();
+    assert!(page["items"].is_array());
+    assert!(page.get("next_cursor").is_some());
+
+    let resumed = client
+        .client
+        .get(&url)
+        .query(&[("q", "track"), ("type", "track"), ("cursor", "r:-5")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resumed.status(), StatusCode::OK);
+
+    for bad in [
+        vec![("q", "track"), ("type", "track"), ("cursor", "nope")],
+        vec![("q", "track"), ("type", "playlist")],
+    ] {
+        let response = client.client.get(&url).query(&bad).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad:?}");
+    }
+
+    let anonymous = reqwest::Client::new()
+        .get(&url)
+        .query(&[("q", "track"), ("type", "track")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+}

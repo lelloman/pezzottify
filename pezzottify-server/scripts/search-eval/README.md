@@ -8,7 +8,7 @@ can be compared against a baseline instead of judged by feel.
   search returns with how many contain every query word.
 - `make_cases.py`: builds cases from listening history. Every played track
   becomes a title query and a title + main artist query.
-- `src/bin/search_eval.rs`: runs the cases. It opens the search database
+- `src/bin/search_eval/`: runs the cases. It opens the search database
   read-only, so it can run against a live server's files.
 
 ```bash

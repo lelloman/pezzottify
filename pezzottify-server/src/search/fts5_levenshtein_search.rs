@@ -13,6 +13,8 @@
 //! 5. Progress is available via `get_stats()`
 
 use super::levenshtein::Vocabulary;
+use super::quick_rank::{self, QuickCandidate, QuickRankWeights};
+use super::row_layout;
 use super::{
     CandidateCoordinator, CandidateDelivery, HashedItemType, ImpressionSource, IndexState,
     ProviderEvidence, RankedCandidate, SearchIndexItem, SearchResult, SearchVault,
@@ -22,12 +24,16 @@ use crate::catalog_store::{CatalogStore, SearchableContentType};
 use anyhow::{bail, Result};
 use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use tracing::{debug, error, info, warn};
 
-const SEARCH_INDEX_SCHEMA_VERSION: i64 = 2;
+/// Schema 3 assigns row ids with `row_layout`, so popularity is part of the
+/// index. Schema 2 is still served, with the previous ranking, until a
+/// schema 3 build is activated.
+const SEARCH_INDEX_SCHEMA_VERSION: i64 = 3;
+const LEGACY_SEARCH_INDEX_SCHEMA_VERSION: i64 = 2;
 const ACTIVE_INDEX: &str = "search_index";
 const BUILD_INDEX: &str = "search_index_building";
 const BUILD_INDEX_CONTENT: &str = "search_index_building_content";
@@ -104,6 +110,7 @@ impl Default for SearchBuildOptions {
 }
 
 struct PreparedSearchDocument {
+    rowid: i64,
     item_id: String,
     display_name: String,
     primary_name: String,
@@ -310,12 +317,15 @@ impl Fts5LevenshteinSearchVault {
         let read_conn = open()?;
         let active_schema_version = Self::get_metadata(&read_conn, "active_search_schema_version")
             .and_then(|value| value.parse::<i64>().ok());
-        if active_schema_version != Some(SEARCH_INDEX_SCHEMA_VERSION)
-            || !Self::is_enriched_index(&read_conn, ACTIVE_INDEX)?
-        {
+        let servable = matches!(
+            active_schema_version,
+            Some(LEGACY_SEARCH_INDEX_SCHEMA_VERSION | SEARCH_INDEX_SCHEMA_VERSION)
+        );
+        if !servable || !Self::is_enriched_index(&read_conn, ACTIVE_INDEX)? {
             bail!(
-                "search index at {} is not a ready schema {} index",
+                "search index at {} is not a ready schema {} or {} index",
                 db_path.display(),
+                LEGACY_SEARCH_INDEX_SCHEMA_VERSION,
                 SEARCH_INDEX_SCHEMA_VERSION
             );
         }
@@ -576,7 +586,7 @@ impl Fts5LevenshteinSearchVault {
                 let batch_len = page.len();
                 let prepared = preparation_pool.install(|| {
                     page.par_iter()
-                        .map(|(_, item)| Self::prepare_searchable_item(item))
+                        .map(|(rowid, item)| Self::prepare_searchable_item(item, *rowid))
                         .collect::<Vec<_>>()
                 });
 
@@ -594,8 +604,8 @@ impl Fts5LevenshteinSearchVault {
                 let insert_result = (|| -> Result<()> {
                     let mut stmt = conn.prepare(
                         "INSERT INTO search_index_building
-                         (item_id,item_type,display_name,primary_name,artist_text,album_text,extra_text)
-                         VALUES(?,?,?,?,?,?,?)",
+                         (rowid,item_id,item_type,display_name,primary_name,artist_text,album_text,extra_text)
+                         VALUES(?,?,?,?,?,?,?,?)",
                     )?;
                     let mut avail_stmt = conn.prepare(
                         "INSERT OR REPLACE INTO item_availability
@@ -603,11 +613,12 @@ impl Fts5LevenshteinSearchVault {
                     )?;
                     let mut available_index_stmt = conn.prepare(&format!(
                         "INSERT INTO {AVAILABLE_BUILD_INDEX}
-                         (item_id,item_type,display_name,primary_name,artist_text,album_text,extra_text)
-                         VALUES(?,?,?,?,?,?,?)"
+                         (rowid,item_id,item_type,display_name,primary_name,artist_text,album_text,extra_text)
+                         VALUES(?,?,?,?,?,?,?,?)"
                     ))?;
                     for item in &prepared {
                         stmt.execute(rusqlite::params![
+                            item.rowid,
                             &item.item_id,
                             phase_name,
                             &item.display_name,
@@ -625,6 +636,7 @@ impl Fts5LevenshteinSearchVault {
                         }
                         if item.is_available {
                             available_index_stmt.execute(rusqlite::params![
+                                item.rowid,
                                 &item.item_id,
                                 phase_name,
                                 &item.display_name,
@@ -753,18 +765,19 @@ impl Fts5LevenshteinSearchVault {
                 after_rowid = page.last().map(|(rowid, _)| *rowid).unwrap_or(after_rowid);
                 let prepared = page
                     .iter()
-                    .map(|(_, item)| Self::prepare_searchable_item(item))
+                    .map(|(rowid, item)| Self::prepare_searchable_item(item, *rowid))
                     .collect::<Vec<_>>();
                 let conn = self.write_conn.lock().unwrap();
                 conn.execute("BEGIN IMMEDIATE", [])?;
                 let insert_result = (|| -> Result<()> {
                     let mut stmt = conn.prepare(&format!(
                         "INSERT INTO {AVAILABLE_BUILD_INDEX}
-                         (item_id,item_type,display_name,primary_name,artist_text,album_text,extra_text)
-                         VALUES(?,?,?,?,?,?,?)"
+                         (rowid,item_id,item_type,display_name,primary_name,artist_text,album_text,extra_text)
+                         VALUES(?,?,?,?,?,?,?,?)"
                     ))?;
                     for item in &prepared {
                         stmt.execute(rusqlite::params![
+                            item.rowid,
                             &item.item_id,
                             phase_name,
                             &item.display_name,
@@ -927,6 +940,14 @@ impl Fts5LevenshteinSearchVault {
             );
         "#,
         )?;
+        let has_mutation_popularity = conn
+            .prepare("SELECT 1 FROM pragma_table_info('search_index_mutations') WHERE name = 'popularity'")?
+            .exists([])?;
+        if !has_mutation_popularity {
+            conn.execute_batch(
+                "ALTER TABLE search_index_mutations ADD COLUMN popularity INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
 
         // Create item_availability table for availability filtering
         conn.execute_batch(
@@ -1167,7 +1188,9 @@ impl Fts5LevenshteinSearchVault {
         Ok(vocabulary)
     }
 
-    fn normalize_text(text: &str) -> String {
+    /// Lowercase, fold accents, and collapse non-alphanumerics to single
+    /// spaces: the form every indexed column is stored in.
+    pub fn normalize_text(text: &str) -> String {
         fn fold(character: char) -> char {
             match character {
                 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
@@ -1216,11 +1239,26 @@ impl Fts5LevenshteinSearchVault {
         Self::metadata_document_parts(&item.name, &item.additional_text)
     }
 
+    fn hashed_type(content_type: SearchableContentType) -> HashedItemType {
+        match content_type {
+            SearchableContentType::Artist => HashedItemType::Artist,
+            SearchableContentType::Album => HashedItemType::Album,
+            SearchableContentType::Track => HashedItemType::Track,
+        }
+    }
+
+    /// `catalog_rowid` must be unique within the item's type.
     fn prepare_searchable_item(
         item: &crate::catalog_store::SearchableItem,
+        catalog_rowid: i64,
     ) -> PreparedSearchDocument {
         let (primary_name, artist_text, album_text, extra_text) = Self::document_parts(item);
         PreparedSearchDocument {
+            rowid: row_layout::encode(
+                Self::hashed_type(item.content_type),
+                item.popularity,
+                catalog_rowid,
+            ),
             item_id: item.id.clone(),
             display_name: item.name.clone(),
             primary_name,
@@ -1261,9 +1299,12 @@ impl Fts5LevenshteinSearchVault {
         )
     }
 
+    /// `stmt` inserts (rowid, item_id, item_type, display_name, primary_name,
+    /// artist_text, album_text, extra_text).
     fn insert_searchable_item(
         stmt: &mut rusqlite::Statement<'_>,
         item: &crate::catalog_store::SearchableItem,
+        catalog_rowid: i64,
     ) -> Result<()> {
         let type_str = match item.content_type {
             SearchableContentType::Artist => "artist",
@@ -1271,8 +1312,13 @@ impl Fts5LevenshteinSearchVault {
             SearchableContentType::Track => "track",
         };
         let (primary, artist, album, extra) = Self::document_parts(item);
+        let rowid = row_layout::encode(
+            Self::hashed_type(item.content_type),
+            item.popularity,
+            catalog_rowid,
+        );
         stmt.execute(rusqlite::params![
-            &item.id, type_str, &item.name, primary, artist, album, extra
+            rowid, &item.id, type_str, &item.name, primary, artist, album, extra
         ])?;
         Ok(())
     }
@@ -1298,19 +1344,26 @@ impl Fts5LevenshteinSearchVault {
             conn.execute("DELETE FROM item_availability", [])?;
             let mut stmt = conn.prepare(
                 "INSERT INTO search_index_building
-                 (item_id, item_type, display_name, primary_name, artist_text, album_text, extra_text)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                 (rowid, item_id, item_type, display_name, primary_name, artist_text, album_text, extra_text)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             )?;
             let mut avail_stmt = conn.prepare(
                 "INSERT OR REPLACE INTO item_availability (item_id, item_type, is_available) VALUES (?, ?, ?)",
             )?;
             let mut available_index_stmt = conn.prepare(&format!(
                 "INSERT INTO {AVAILABLE_BUILD_INDEX}
-                 (item_id, item_type, display_name, primary_name, artist_text, album_text, extra_text)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)"
+                 (rowid, item_id, item_type, display_name, primary_name, artist_text, album_text, extra_text)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
             ))?;
 
-            for item in &searchable {
+            // Positions only need to be unique per type; list order is.
+            for (position, item) in searchable.iter().enumerate() {
+                let position = position as i64 + 1;
+                let rowid = row_layout::encode(
+                    Self::hashed_type(item.content_type),
+                    item.popularity,
+                    position,
+                );
                 let (primary, artist, album, extra) = Self::document_parts(item);
                 vocabulary.add_text(&format!("{primary} {artist} {album} {extra}"));
                 let type_str = match item.content_type {
@@ -1318,10 +1371,10 @@ impl Fts5LevenshteinSearchVault {
                     SearchableContentType::Album => "album",
                     SearchableContentType::Track => "track",
                 };
-                Self::insert_searchable_item(&mut stmt, item)?;
+                Self::insert_searchable_item(&mut stmt, item, position)?;
                 if item.is_available {
                     available_index_stmt.execute(rusqlite::params![
-                        &item.id, type_str, &item.name, primary, artist, album, extra
+                        rowid, &item.id, type_str, &item.name, primary, artist, album, extra
                     ])?;
                 }
                 avail_stmt.execute(rusqlite::params![
@@ -1394,8 +1447,8 @@ impl Fts5LevenshteinSearchVault {
                 Self::create_enriched_index(conn, AVAILABLE_BUILD_INDEX)?;
                 conn.execute_batch(&format!(
                     "INSERT INTO {AVAILABLE_BUILD_INDEX}
-                     (item_id,item_type,display_name,primary_name,artist_text,album_text,extra_text)
-                     SELECT s.item_id,s.item_type,s.display_name,s.primary_name,
+                     (rowid,item_id,item_type,display_name,primary_name,artist_text,album_text,extra_text)
+                     SELECT s.rowid,s.item_id,s.item_type,s.display_name,s.primary_name,
                             s.artist_text,s.album_text,s.extra_text
                      FROM {BUILD_INDEX} s
                      INNER JOIN item_availability a
@@ -1411,7 +1464,7 @@ impl Fts5LevenshteinSearchVault {
             info!(mutation_count, "Replaying search index mutation journal");
             let mut mutations = conn.prepare(
                 "SELECT operation, item_id, item_type, display_name, primary_name,
-                        artist_text, album_text, extra_text
+                        artist_text, album_text, extra_text, popularity
                  FROM search_index_mutations ORDER BY sequence",
             )?;
             let rows = mutations.query_map([], |row| {
@@ -1424,21 +1477,33 @@ impl Fts5LevenshteinSearchVault {
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, Option<String>>(6)?,
                     row.get::<_, Option<String>>(7)?,
+                    row.get::<_, i64>(8)?,
                 ))
             })?;
             for row in rows {
-                let (operation, id, item_type, display, primary, artist, album, extra) = row?;
+                let (operation, id, item_type, display, primary, artist, album, extra, popularity) =
+                    row?;
+                let popularity = popularity.clamp(0, 100) as u8;
+                let hashed_type = Self::str_to_item_type(&item_type).ok_or_else(|| {
+                    anyhow::anyhow!("unknown item type {item_type:?} in mutation journal")
+                })?;
+                let mut rowid = None;
                 conn.execute(
                     &format!("DELETE FROM {BUILD_INDEX} WHERE item_id = ?1 AND item_type = ?2"),
                     rusqlite::params![id, item_type],
                 )?;
                 if operation == "upsert" {
+                    let new_rowid =
+                        Self::late_rowid(conn, BUILD_INDEX, hashed_type, popularity)?.max(
+                            Self::late_rowid(conn, AVAILABLE_BUILD_INDEX, hashed_type, popularity)?,
+                        );
                     conn.execute(
                         &format!("INSERT INTO {BUILD_INDEX}
-                          (item_id,item_type,display_name,primary_name,artist_text,album_text,extra_text)
-                          VALUES(?1,?2,?3,?4,?5,?6,?7)"),
-                        rusqlite::params![id, item_type, display, primary, artist, album, extra],
+                          (rowid,item_id,item_type,display_name,primary_name,artist_text,album_text,extra_text)
+                          VALUES(?1,?2,?3,?4,?5,?6,?7,?8)"),
+                        rusqlite::params![new_rowid, id, item_type, display, primary, artist, album, extra],
                     )?;
+                    rowid = Some(new_rowid);
                 }
                 conn.execute(
                     &format!(
@@ -1455,14 +1520,14 @@ impl Fts5LevenshteinSearchVault {
                     )
                     .unwrap_or(0)
                     != 0;
-                if operation == "upsert" && is_available {
+                if let (Some(rowid), true) = (rowid, is_available) {
                     conn.execute(
                         &format!(
                             "INSERT INTO {AVAILABLE_BUILD_INDEX}
-                             (item_id,item_type,display_name,primary_name,artist_text,album_text,extra_text)
-                             VALUES(?1,?2,?3,?4,?5,?6,?7)"
+                             (rowid,item_id,item_type,display_name,primary_name,artist_text,album_text,extra_text)
+                             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)"
                         ),
-                        rusqlite::params![id, item_type, display, primary, artist, album, extra],
+                        rusqlite::params![rowid, id, item_type, display, primary, artist, album, extra],
                     )?;
                 }
             }
@@ -1657,6 +1722,44 @@ impl Fts5LevenshteinSearchVault {
         debug!("Updated popularity scores for {} items", items.len());
     }
 
+    /// Replace every popularity score with `items`, in one transaction.
+    pub fn replace_popularity(&self, items: &[(String, HashedItemType, u64, f64)]) -> Result<()> {
+        let conn = self.write_conn.lock().unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        conn.execute("BEGIN IMMEDIATE", [])?;
+        let result = (|| -> Result<()> {
+            conn.execute("DELETE FROM item_popularity", [])?;
+            let mut stmt = conn.prepare(
+                "INSERT OR REPLACE INTO item_popularity
+                 (item_id, item_type, play_count, score, updated_at) VALUES (?, ?, ?, ?, ?)",
+            )?;
+            for (id, item_type, play_count, score) in items {
+                stmt.execute(rusqlite::params![
+                    id,
+                    Self::item_type_to_str(item_type),
+                    *play_count as i64,
+                    score,
+                    now
+                ])?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                conn.execute("COMMIT", [])?;
+                debug!("Replaced popularity scores with {} items", items.len());
+                Ok(())
+            }
+            Err(error) => {
+                let _ = conn.execute("ROLLBACK", []);
+                Err(error)
+            }
+        }
+    }
+
     /// Add or update items in the search index.
     pub fn upsert_items(&self, items: &[super::SearchIndexItem]) -> Result<()> {
         if items.is_empty() {
@@ -1675,11 +1778,22 @@ impl Fts5LevenshteinSearchVault {
                 )?;
                 let (primary, artist, album, extra) = Self::index_item_document_parts(item);
                 if enriched {
+                    // The available index shares row ids with the full one.
+                    let rowid =
+                        Self::late_rowid(&conn, ACTIVE_INDEX, item.item_type, item.popularity)?
+                            .max(Self::late_rowid(
+                                &conn,
+                                AVAILABLE_INDEX,
+                                item.item_type,
+                                item.popularity,
+                            )?);
                     conn.execute(
                         "INSERT INTO search_index
-                         (item_id,item_type,display_name,primary_name,artist_text,album_text,extra_text)
-                         VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                        rusqlite::params![item.id, type_str, item.name, primary, artist, album, extra],
+                         (rowid,item_id,item_type,display_name,primary_name,artist_text,album_text,extra_text)
+                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                        rusqlite::params![
+                            rowid, item.id, type_str, item.name, primary, artist, album, extra
+                        ],
                     )?;
                     conn.execute(
                         &format!(
@@ -1700,11 +1814,11 @@ impl Fts5LevenshteinSearchVault {
                         conn.execute(
                             &format!(
                                 "INSERT INTO {AVAILABLE_INDEX}
-                                 (item_id,item_type,display_name,primary_name,artist_text,album_text,extra_text)
-                                 VALUES(?1,?2,?3,?4,?5,?6,?7)"
+                                 (rowid,item_id,item_type,display_name,primary_name,artist_text,album_text,extra_text)
+                                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)"
                             ),
                             rusqlite::params![
-                                item.id, type_str, item.name, primary, artist, album, extra
+                                rowid, item.id, type_str, item.name, primary, artist, album, extra
                             ],
                         )?;
                     }
@@ -1717,9 +1831,18 @@ impl Fts5LevenshteinSearchVault {
                 if Self::get_metadata(&conn, "build_in_progress").as_deref() == Some("true") {
                     conn.execute(
                         "INSERT INTO search_index_mutations
-                         (operation,item_id,item_type,display_name,primary_name,artist_text,album_text,extra_text)
-                         VALUES('upsert',?1,?2,?3,?4,?5,?6,?7)",
-                        rusqlite::params![item.id, type_str, item.name, primary, artist, album, extra],
+                         (operation,item_id,item_type,display_name,primary_name,artist_text,album_text,extra_text,popularity)
+                         VALUES('upsert',?1,?2,?3,?4,?5,?6,?7,?8)",
+                        rusqlite::params![
+                            item.id,
+                            type_str,
+                            item.name,
+                            primary,
+                            artist,
+                            album,
+                            extra,
+                            item.popularity
+                        ],
                     )?;
                 }
             }
@@ -1790,6 +1913,27 @@ impl Fts5LevenshteinSearchVault {
                 Err(e)
             }
         }
+    }
+
+    /// Next free row id, in the band `row_layout` reserves for documents
+    /// added outside a full build.
+    fn late_rowid(
+        conn: &Connection,
+        table: &str,
+        item_type: HashedItemType,
+        popularity: u8,
+    ) -> Result<i64> {
+        let (low, high) = row_layout::late_range(item_type, popularity);
+        let last: Option<i64> = conn.query_row(
+            &format!("SELECT max(rowid) FROM {table} WHERE rowid BETWEEN ?1 AND ?2"),
+            [low, high],
+            |row| row.get(0),
+        )?;
+        let next = last.map_or(low, |last| last + 1);
+        if next > high {
+            bail!("no free search row id left for {item_type:?} at popularity {popularity}");
+        }
+        Ok(next)
     }
 
     fn item_type_to_str(item_type: &HashedItemType) -> &'static str {
@@ -2113,13 +2257,16 @@ impl Fts5LevenshteinSearchVault {
                         )?;
                     }
                     let (primary, artist, album, extra) = Self::index_item_document_parts(item);
+                    let rowid =
+                        Self::late_rowid(&conn, AVAILABLE_INDEX, item.item_type, item.popularity)?;
                     conn.execute(
                         &format!(
                             "INSERT INTO {AVAILABLE_INDEX}
-                             (item_id,item_type,display_name,primary_name,artist_text,album_text,extra_text)
-                             VALUES(?1,?2,?3,?4,?5,?6,?7)"
+                             (rowid,item_id,item_type,display_name,primary_name,artist_text,album_text,extra_text)
+                             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)"
                         ),
                         rusqlite::params![
+                            rowid,
                             item.id,
                             type_str,
                             item.name,
@@ -2461,6 +2608,357 @@ impl Fts5LevenshteinSearchVault {
         format!("\"{}\"", text.replace('"', "\"\""))
     }
 
+    /// Every item of a type containing all query words, a page at a time.
+    ///
+    /// Phase "t" walks items with the words in their title, phase "r" the
+    /// others. Both walk row ids upwards, which on a schema 3 index means
+    /// most popular first; the cursor is the phase and the last row id, so
+    /// each page costs the same however deep it is.
+    pub fn browse_index(
+        &self,
+        query: &str,
+        item_type: HashedItemType,
+        cursor: Option<&str>,
+        limit: usize,
+        available_only: bool,
+    ) -> Result<super::BrowsePage> {
+        let normalized = Self::normalize_text(Self::quoted_phrase(query).unwrap_or(query));
+        if normalized.is_empty() || limit == 0 {
+            return Ok(super::BrowsePage::default());
+        }
+        let words = normalized
+            .split_whitespace()
+            .map(Self::fts_phrase)
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let title_expression = format!("primary_name : ({words})");
+        let rest_expression = format!("({words}) NOT primary_name : ({words})");
+
+        let conn = self.read_conn.lock().unwrap();
+        let index_table = if available_only {
+            AVAILABLE_INDEX
+        } else {
+            ACTIVE_INDEX
+        };
+        let ranked = Self::has_ranked_layout(&conn);
+        let (low, high) = if ranked {
+            row_layout::range(item_type, 0)
+        } else {
+            (i64::MIN, i64::MAX)
+        };
+        let (mut phase, mut after) = match cursor {
+            None => ('t', low.saturating_sub(1)),
+            Some(cursor) => {
+                let (phase, rowid) = cursor
+                    .split_once(':')
+                    .filter(|(phase, _)| matches!(*phase, "t" | "r"))
+                    .ok_or_else(|| anyhow::anyhow!("invalid browse cursor"))?;
+                let rowid: i64 = rowid
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid browse cursor"))?;
+                (phase.chars().next().unwrap_or('t'), rowid)
+            }
+        };
+        // Without the layout, the type lives only in an unindexed column.
+        let type_clause = if ranked { "" } else { "AND item_type = ?5" };
+        let type_str = Self::item_type_to_str(&item_type);
+
+        let mut items = Vec::with_capacity(limit);
+        let mut next_cursor = None;
+        loop {
+            let expression = if phase == 't' {
+                &title_expression
+            } else {
+                &rest_expression
+            };
+            let sql = format!(
+                "SELECT rowid, item_id, display_name FROM {index_table}
+                 WHERE {index_table} MATCH ?1 AND rowid > ?2 AND rowid <= ?3 {type_clause}
+                 ORDER BY rowid LIMIT ?4"
+            );
+            let wanted = limit - items.len();
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![
+                Box::new(expression.clone()),
+                Box::new(after),
+                Box::new(high),
+                Box::new(wanted as i64 + 1),
+            ];
+            if !ranked {
+                params.push(Box::new(type_str));
+            }
+            let refs: Vec<&dyn rusqlite::ToSql> =
+                params.iter().map(|value| value.as_ref()).collect();
+            let rows = stmt
+                .query_map(refs.as_slice(), |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let more_in_phase = rows.len() > wanted;
+            for (rowid, item_id, display_name) in rows.into_iter().take(wanted) {
+                after = rowid;
+                let popularity = if ranked {
+                    u32::from(row_layout::popularity(rowid))
+                } else {
+                    0
+                };
+                items.push(SearchResult {
+                    item_id,
+                    item_type,
+                    score: popularity,
+                    adjusted_score: i64::from(popularity),
+                    matchable_text: display_name,
+                });
+            }
+            if more_in_phase {
+                next_cursor = Some(format!("{phase}:{after}"));
+                break;
+            }
+            if phase == 'r' {
+                break;
+            }
+            // Title matches are exhausted: continue with the other matches.
+            phase = 'r';
+            after = low.saturating_sub(1);
+            if items.len() == limit {
+                next_cursor = Some(format!("r:{after}"));
+                break;
+            }
+        }
+        Ok(super::BrowsePage { items, next_cursor })
+    }
+
+    /// Whether the active index assigns row ids with `row_layout`, so the
+    /// popularity-aware search below can run on it.
+    fn has_ranked_layout(conn: &Connection) -> bool {
+        Self::get_metadata(conn, "active_search_schema_version")
+            .and_then(|value| value.parse::<i64>().ok())
+            .is_some_and(|version| version >= SEARCH_INDEX_SCHEMA_VERSION)
+    }
+
+    /// Matches of one type, either most popular first (row id order, which
+    /// FTS5 walks and stops early) or best text match first (bm25, which
+    /// scores every match in the row id range).
+    #[allow(clippy::too_many_arguments)]
+    fn ranked_rows(
+        conn: &Connection,
+        index_table: &str,
+        expression: &str,
+        item_type: HashedItemType,
+        min_popularity: u8,
+        by_text: bool,
+        limit: usize,
+    ) -> Vec<RankedRow> {
+        let (low, high) = row_layout::range(item_type, min_popularity);
+        let order = if by_text {
+            "AND rank MATCH 'bm25(0.0, 0.0, 0.0, 10.0, 6.0, 3.0, 1.0)' ORDER BY rank"
+        } else {
+            "ORDER BY rowid"
+        };
+        let sql = format!(
+            "SELECT rowid, item_id, display_name, artist_text, album_text
+             FROM {index_table}
+             WHERE {index_table} MATCH ?1 AND rowid BETWEEN ?2 AND ?3 {order}
+             LIMIT ?4"
+        );
+        let rows = conn.prepare_cached(&sql).and_then(|mut stmt| {
+            stmt.query_map(
+                rusqlite::params![expression, low, high, limit as i64],
+                |row| {
+                    Ok(RankedRow {
+                        rowid: row.get(0)?,
+                        item_id: row.get(1)?,
+                        display_name: row.get(2)?,
+                        artist_text: row.get(3)?,
+                        album_text: row.get(4)?,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        });
+        match rows {
+            Ok(rows) => rows,
+            Err(error) => {
+                warn!(%error, expression, "Ranked search pass failed");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Quick search on a schema 3 index: gather candidates per type by
+    /// popularity and by text match, then score them with `quick_rank`.
+    #[allow(clippy::too_many_arguments)]
+    fn search_ranked(
+        &self,
+        conn: &Connection,
+        index_table: &str,
+        normalized: &str,
+        explicit_phrase: bool,
+        max_results: usize,
+        filter: &Option<Vec<HashedItemType>>,
+        available_only: bool,
+    ) -> Vec<SearchResult> {
+        let types = filter.clone().unwrap_or_else(|| {
+            vec![
+                HashedItemType::Artist,
+                HashedItemType::Album,
+                HashedItemType::Track,
+            ]
+        });
+        let tokens: Vec<&str> = normalized.split_whitespace().collect();
+        let mut rows: HashMap<i64, RankedRow> = HashMap::new();
+        let mut collect = |expression: &str, min_popularity: u8, by_text: bool, limit: usize| {
+            let mut found = 0;
+            for item_type in &types {
+                for row in Self::ranked_rows(
+                    conn,
+                    index_table,
+                    expression,
+                    *item_type,
+                    min_popularity,
+                    by_text,
+                    limit,
+                ) {
+                    found += 1;
+                    rows.entry(row.rowid).or_insert(row);
+                }
+            }
+            found
+        };
+
+        let mut queries: Vec<(String, f64)> = vec![(normalized.to_string(), 0.0)];
+        if explicit_phrase {
+            let phrase = Self::fts_phrase(normalized);
+            collect(&phrase, 0, false, RANKED_POPULAR_PER_TYPE);
+            collect(
+                &phrase,
+                RANKED_TEXT_MIN_POPULARITY,
+                true,
+                RANKED_TEXT_PER_TYPE,
+            );
+        } else {
+            let all_words = tokens
+                .iter()
+                .map(|token| Self::fts_phrase(token))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            collect(
+                &format!("primary_name : {}", Self::fts_phrase(normalized)),
+                0,
+                false,
+                RANKED_POPULAR_PER_TYPE,
+            );
+            let all_words_found = collect(&all_words, 0, false, RANKED_POPULAR_PER_TYPE);
+            collect(
+                &all_words,
+                RANKED_TEXT_MIN_POPULARITY,
+                true,
+                RANKED_TEXT_PER_TYPE,
+            );
+
+            // Fallbacks for when the words as typed find little.
+            let scarce = all_words_found < RANKED_POPULAR_PER_TYPE * types.len();
+            if scarce {
+                let corrected = Self::normalize_text(&self.correct_query(normalized));
+                let variants: Vec<String> = self
+                    .expanded_query_variants(normalized)
+                    .into_iter()
+                    .map(|variant| Self::normalize_text(&variant))
+                    .chain(std::iter::once(corrected.clone()))
+                    .filter(|variant| !variant.is_empty() && variant != normalized)
+                    .take(EXPANDED_MAX_VARIANTS)
+                    .collect();
+                if !variants.is_empty() {
+                    let expression = variants
+                        .iter()
+                        .map(|variant| Self::fts_phrase(variant))
+                        .collect::<Vec<_>>()
+                        .join(" OR ");
+                    collect(&expression, 0, false, RANKED_FALLBACK_PER_TYPE);
+                    for variant in variants {
+                        queries.push((variant, RANKED_TYPO_PENALTY));
+                    }
+                }
+                if tokens.len() > 1 {
+                    let terms: Vec<String> = tokens
+                        .iter()
+                        .filter(|token| {
+                            Self::term_is_selective(conn, index_table, token, ANY_TOKEN_MAX_MATCHES)
+                        })
+                        .map(|token| Self::fts_phrase(token))
+                        .collect();
+                    if !terms.is_empty() {
+                        collect(&terms.join(" OR "), 0, false, RANKED_FALLBACK_PER_TYPE);
+                    }
+                }
+            }
+        }
+
+        let mut candidates = Vec::with_capacity(rows.len());
+        for row in rows.into_values() {
+            let Some(item_type) = row_layout::item_type(row.rowid) else {
+                continue;
+            };
+            if available_only
+                && !conn
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM item_availability
+                            WHERE item_id = ?1 AND item_type = ?2 AND is_available = 1
+                        )",
+                        rusqlite::params![row.item_id, Self::item_type_to_str(&item_type)],
+                        |result| result.get::<_, bool>(0),
+                    )
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let local_popularity = conn
+                .prepare_cached(
+                    "SELECT score FROM item_popularity WHERE item_id = ?1 AND item_type = ?2",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_row(
+                        rusqlite::params![row.item_id, Self::item_type_to_str(&item_type)],
+                        |result| result.get::<_, f64>(0),
+                    )
+                })
+                .unwrap_or(0.0);
+            candidates.push(QuickCandidate {
+                item_id: row.item_id,
+                item_type,
+                display_name: row.display_name,
+                artist_text: row.artist_text,
+                album_text: row.album_text,
+                popularity: row_layout::popularity(row.rowid),
+                local_popularity,
+            });
+        }
+
+        let queries: Vec<(&str, f64)> = queries
+            .iter()
+            .map(|(query, penalty)| (query.as_str(), *penalty))
+            .collect();
+        quick_rank::rank_queries(&queries, candidates, &QuickRankWeights::default())
+            .into_iter()
+            .take(max_results)
+            .map(|(candidate, score)| SearchResult {
+                item_id: candidate.item_id,
+                item_type: candidate.item_type,
+                // The streaming pipeline reads `score` on a 0..=10000 scale.
+                score: (score.max(0.0) / quick_rank::MAX_DEFAULT_SCORE * 10_000.0)
+                    .round()
+                    .min(10_000.0) as u32,
+                adjusted_score: (score * 1_000_000.0).round() as i64,
+                matchable_text: candidate.display_name,
+            })
+            .collect()
+    }
+
     fn search_enriched(
         &self,
         query: &str,
@@ -2484,6 +2982,17 @@ impl Fts5LevenshteinSearchVault {
         } else {
             ACTIVE_INDEX
         };
+        if Self::has_ranked_layout(&conn) {
+            return self.search_ranked(
+                &conn,
+                index_table,
+                &normalized,
+                explicit_phrase.is_some(),
+                max_results,
+                &filter,
+                available_only,
+            );
+        }
         let mut channels = Vec::new();
 
         if explicit_phrase.is_some() {
@@ -2627,6 +3136,27 @@ const EXPANDED_MAX_VARIANTS: usize = 16;
 /// Words matching more rows than this are left out of the any-word search
 /// pass: ranking them costs seconds and their partial matches are noise.
 const ANY_TOKEN_MAX_MATCHES: usize = 100_000;
+
+/// Schema 3 search: most popular matches taken per type from each
+/// popularity-ordered pass.
+const RANKED_POPULAR_PER_TYPE: usize = 100;
+/// Best text matches taken per type.
+const RANKED_TEXT_PER_TYPE: usize = 120;
+/// The text-ordered pass only scores items at least this popular (about a
+/// fifth of the catalog); popularity-ordered passes cover the rest.
+const RANKED_TEXT_MIN_POPULARITY: u8 = 1;
+/// Matches taken per type from the typo and any-word fallbacks.
+const RANKED_FALLBACK_PER_TYPE: usize = 40;
+/// Score removed when a candidate only matches a typo-corrected query.
+const RANKED_TYPO_PENALTY: f64 = 0.5;
+
+struct RankedRow {
+    rowid: i64,
+    item_id: String,
+    display_name: String,
+    artist_text: String,
+    album_text: String,
+}
 
 impl SearchVault for Fts5LevenshteinSearchVault {
     fn search(
@@ -2862,6 +3392,17 @@ impl SearchVault for Fts5LevenshteinSearchVault {
         results
     }
 
+    fn browse(
+        &self,
+        query: &str,
+        item_type: HashedItemType,
+        cursor: Option<&str>,
+        limit: usize,
+        available_only: bool,
+    ) -> anyhow::Result<super::BrowsePage> {
+        self.browse_index(query, item_type, cursor, limit, available_only)
+    }
+
     fn rebuild_index(&self) -> anyhow::Result<()> {
         Fts5LevenshteinSearchVault::rebuild_index(self)
     }
@@ -2876,6 +3417,12 @@ impl SearchVault for Fts5LevenshteinSearchVault {
 
     fn update_popularity(&self, items: &[(String, HashedItemType, u64, f64)]) {
         Fts5LevenshteinSearchVault::update_popularity(self, items)
+    }
+
+    fn replace_popularity(&self, items: &[(String, HashedItemType, u64, f64)]) {
+        if let Err(error) = Fts5LevenshteinSearchVault::replace_popularity(self, items) {
+            warn!(%error, "Failed to replace popularity scores");
+        }
     }
 
     fn get_stats(&self) -> SearchVaultStats {
@@ -3298,6 +3845,7 @@ mod tests {
                 content_type: SearchableContentType::Artist,
                 additional_text: vec![],
                 is_available: true,
+                popularity: 0,
             },
             SearchableItem {
                 id: "a2".to_string(),
@@ -3305,6 +3853,7 @@ mod tests {
                 content_type: SearchableContentType::Artist,
                 additional_text: vec![],
                 is_available: true,
+                popularity: 0,
             },
         ]));
 
@@ -3338,6 +3887,7 @@ mod tests {
                 content_type: SearchableContentType::Track,
                 additional_text: vec!["artist:Chopin".into()],
                 is_available: true,
+                popularity: 0,
             },
             SearchableItem {
                 id: "missing".into(),
@@ -3345,6 +3895,7 @@ mod tests {
                 content_type: SearchableContentType::Track,
                 additional_text: vec!["artist:Chopin".into()],
                 is_available: false,
+                popularity: 0,
             },
         ];
         {
@@ -3395,6 +3946,7 @@ mod tests {
                 content_type: SearchableContentType::Artist,
                 additional_text: vec![],
                 is_available: true,
+                popularity: 0,
             },
             SearchableItem {
                 id: "a2".to_string(),
@@ -3402,6 +3954,7 @@ mod tests {
                 content_type: SearchableContentType::Artist,
                 additional_text: vec![],
                 is_available: true,
+                popularity: 0,
             },
         ]));
 
@@ -3437,6 +3990,7 @@ mod tests {
                 content_type: SearchableContentType::Artist,
                 additional_text: vec![],
                 is_available: true,
+                popularity: 0,
             }])),
             &db_path,
             &registry,
@@ -3465,6 +4019,7 @@ mod tests {
                 content_type: SearchableContentType::Artist,
                 additional_text: vec![],
                 is_available: true,
+                popularity: 0,
             });
         }
         items.push(SearchableItem {
@@ -3473,6 +4028,7 @@ mod tests {
             content_type: SearchableContentType::Artist,
             additional_text: vec![],
             is_available: true,
+            popularity: 0,
         });
 
         let catalog = Arc::new(MockCatalogStore::new(items));
@@ -3497,6 +4053,7 @@ mod tests {
                 content_type: SearchableContentType::Artist,
                 additional_text: vec![],
                 is_available: true,
+                popularity: 0,
             },
             SearchableItem {
                 id: "palla".to_string(),
@@ -3504,6 +4061,7 @@ mod tests {
                 content_type: SearchableContentType::Track,
                 additional_text: vec![],
                 is_available: true,
+                popularity: 0,
             },
             SearchableItem {
                 id: "alla".to_string(),
@@ -3511,6 +4069,7 @@ mod tests {
                 content_type: SearchableContentType::Track,
                 additional_text: vec![],
                 is_available: true,
+                popularity: 0,
             },
         ];
 
@@ -3552,6 +4111,7 @@ mod tests {
                 content_type: SearchableContentType::Artist,
                 additional_text: vec![],
                 is_available: true,
+                popularity: 0,
             },
             SearchableItem {
                 id: "album1".to_string(),
@@ -3559,6 +4119,7 @@ mod tests {
                 content_type: SearchableContentType::Album,
                 additional_text: vec![],
                 is_available: true,
+                popularity: 0,
             },
             SearchableItem {
                 id: "track1".to_string(),
@@ -3566,6 +4127,7 @@ mod tests {
                 content_type: SearchableContentType::Track,
                 additional_text: vec![],
                 is_available: true,
+                popularity: 0,
             },
         ];
 
@@ -3648,6 +4210,7 @@ mod tests {
                 content_type: SearchableContentType::Artist,
                 additional_text: vec![],
                 is_available: true,
+                popularity: 0,
             },
             SearchableItem {
                 id: "a2".to_string(),
@@ -3655,6 +4218,7 @@ mod tests {
                 content_type: SearchableContentType::Artist,
                 additional_text: vec![],
                 is_available: true,
+                popularity: 0,
             },
             SearchableItem {
                 id: "a3".to_string(),
@@ -3662,6 +4226,7 @@ mod tests {
                 content_type: SearchableContentType::Artist,
                 additional_text: vec![],
                 is_available: true,
+                popularity: 0,
             },
             SearchableItem {
                 id: "a4".to_string(),
@@ -3669,6 +4234,7 @@ mod tests {
                 content_type: SearchableContentType::Artist,
                 additional_text: vec![],
                 is_available: true,
+                popularity: 0,
             },
             SearchableItem {
                 id: "a5".to_string(),
@@ -3676,6 +4242,7 @@ mod tests {
                 content_type: SearchableContentType::Artist,
                 additional_text: vec![],
                 is_available: true,
+                popularity: 0,
             },
         ];
 
@@ -3751,6 +4318,7 @@ mod tests {
             content_type: SearchableContentType::Artist,
             additional_text: vec![],
             is_available: true,
+            popularity: 0,
         }];
 
         let vault = Arc::new(
@@ -3817,6 +4385,7 @@ mod tests {
                 content_type: SearchableContentType::Track,
                 additional_text: vec!["artist:Chopin".into()],
                 is_available: true,
+                popularity: 0,
             },
             SearchableItem {
                 id: "unavailable".into(),
@@ -3824,6 +4393,7 @@ mod tests {
                 content_type: SearchableContentType::Track,
                 additional_text: vec!["artist:Chopin".into()],
                 is_available: false,
+                popularity: 0,
             },
         ]));
 
@@ -3865,6 +4435,7 @@ mod tests {
                 content_type: SearchableContentType::Artist,
                 additional_text: vec![],
                 is_available: true,
+                popularity: 0,
             },
             SearchableItem {
                 id: "unavailable_artist".to_string(),
@@ -3872,6 +4443,7 @@ mod tests {
                 content_type: SearchableContentType::Artist,
                 additional_text: vec![],
                 is_available: false,
+                popularity: 0,
             },
             SearchableItem {
                 id: "available_album".to_string(),
@@ -3879,6 +4451,7 @@ mod tests {
                 content_type: SearchableContentType::Album,
                 additional_text: vec![],
                 is_available: true,
+                popularity: 0,
             },
             SearchableItem {
                 id: "unavailable_album".to_string(),
@@ -3886,6 +4459,7 @@ mod tests {
                 content_type: SearchableContentType::Album,
                 additional_text: vec![],
                 is_available: false,
+                popularity: 0,
             },
         ];
 
@@ -3942,6 +4516,7 @@ mod tests {
                 content_type: SearchableContentType::Track,
                 additional_text: vec![],
                 is_available: true,
+                popularity: 0,
             },
             SearchableItem {
                 id: "track2".to_string(),
@@ -3949,6 +4524,7 @@ mod tests {
                 content_type: SearchableContentType::Track,
                 additional_text: vec![],
                 is_available: false,
+                popularity: 0,
             },
         ];
 
@@ -4000,6 +4576,7 @@ mod tests {
             content_type: SearchableContentType::Track,
             additional_text: vec!["artist:Fast Artist".to_string()],
             is_available: false,
+            popularity: 0,
         }]));
         let vault =
             Fts5LevenshteinSearchVault::new(catalog, &db_path, &crate::backup::DbRegistry::new())
@@ -4015,6 +4592,7 @@ mod tests {
                 name: "Immediate Playback".to_string(),
                 item_type: HashedItemType::Track,
                 additional_text: vec!["artist:Fast Artist".to_string()],
+                popularity: 0,
             }])
             .unwrap();
 
@@ -4029,6 +4607,7 @@ mod tests {
                 name: "Immediate Playback".to_string(),
                 item_type: HashedItemType::Track,
                 additional_text: vec!["artist:Fast Artist".to_string()],
+                popularity: 0,
             }])
             .unwrap();
         assert_eq!(
@@ -4063,6 +4642,7 @@ mod tests {
                 name: "Immediate Playback".to_owned(),
                 item_type: HashedItemType::Track,
                 additional_text: vec![],
+                popularity: 0,
             }])
             .unwrap();
         let count = || {
@@ -4278,6 +4858,7 @@ mod tests {
                 content_type: SearchableContentType::Artist,
                 additional_text: vec!["extra:romantic classical".into()],
                 is_available: true,
+                popularity: 0,
             },
             SearchableItem {
                 id: "chopin_etude".into(),
@@ -4288,6 +4869,7 @@ mod tests {
                     "album:Complete Études".into(),
                 ],
                 is_available: true,
+                popularity: 0,
             },
             SearchableItem {
                 id: "rach_etude".into(),
@@ -4295,6 +4877,7 @@ mod tests {
                 content_type: SearchableContentType::Track,
                 additional_text: vec!["artist:Sergei Rachmaninoff".into()],
                 is_available: true,
+                popularity: 0,
             },
         ];
         let vault = Fts5LevenshteinSearchVault::new(
@@ -4304,7 +4887,15 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(vault.search("etude", 10, None)[0].item_id, "chopin_etude");
+        // Both titles start with the word; with equal popularity the shorter
+        // title ranks first, so only check that both lead the results.
+        let leading: HashSet<_> = vault
+            .search("etude", 10, None)
+            .into_iter()
+            .take(2)
+            .map(|result| result.item_id)
+            .collect();
+        assert!(leading.contains("chopin_etude") && leading.contains("rach_etude"));
         let results = vault.search("chopin etude", 10, None);
         assert_eq!(results[0].item_id, "chopin_etude");
         assert!(
@@ -4334,6 +4925,7 @@ mod tests {
             content_type: SearchableContentType::Track,
             additional_text: Vec::new(),
             is_available: true,
+            popularity: 0,
         };
         let items = vec![
             track("blue_train", "Blue Train"),
@@ -4364,6 +4956,323 @@ mod tests {
         assert!(selective("blue", 2));
     }
 
+    fn ranked_item(
+        id: &str,
+        name: &str,
+        content_type: SearchableContentType,
+        artist: &str,
+        popularity: u8,
+    ) -> SearchableItem {
+        SearchableItem {
+            id: id.into(),
+            name: name.into(),
+            content_type,
+            additional_text: if artist.is_empty() {
+                Vec::new()
+            } else {
+                vec![format!("artist:{artist}")]
+            },
+            is_available: id.ends_with("_available"),
+            popularity,
+        }
+    }
+
+    fn ranked_vault(temp_dir: &TempDir) -> Fts5LevenshteinSearchVault {
+        use SearchableContentType::{Album, Artist, Track};
+        let items = vec![
+            ranked_item("song_artist", "Your Song", Artist, "", 0),
+            ranked_item("cover", "Your Song", Track, "Silenus Songs", 3),
+            ranked_item("padded", "Your Song Your Song", Track, "Someone", 20),
+            ranked_item("elton", "Your Song - Remastered", Track, "Elton John", 78),
+            ranked_item("elton_album", "Elton John", Album, "Elton John", 60),
+            ranked_item("tribute_available", "Your Song", Track, "Tribute", 1),
+        ];
+        Fts5LevenshteinSearchVault::new(
+            Arc::new(MockCatalogStore::new(items)),
+            &temp_dir.path().join("search.db"),
+            &crate::backup::DbRegistry::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn ranked_search_puts_the_famous_original_first() {
+        let temp_dir = TempDir::new().unwrap();
+        let vault = ranked_vault(&temp_dir);
+        {
+            let conn = vault.read_conn.lock().unwrap();
+            assert!(Fts5LevenshteinSearchVault::has_ranked_layout(&conn));
+        }
+
+        let results = vault.search("your song", 10, None);
+        assert_eq!(results[0].item_id, "elton");
+        assert!(results
+            .windows(2)
+            .all(|pair| pair[0].score >= pair[1].score));
+        assert!(results[0].score <= 10_000);
+        let cover = results.iter().position(|result| result.item_id == "cover");
+        let padded = results.iter().position(|result| result.item_id == "padded");
+        assert!(cover.is_some() && padded.is_some());
+
+        let tracks = vault.search("your song", 10, Some(vec![HashedItemType::Track]));
+        assert!(tracks
+            .iter()
+            .all(|result| result.item_type == HashedItemType::Track));
+        assert_eq!(
+            vault.search("your song elton john", 10, None)[0].item_id,
+            "elton"
+        );
+        assert_eq!(vault.search("\"your song\"", 10, None)[0].item_id, "elton");
+
+        let available = vault.search_with_availability("your song", 10, None, true);
+        assert_eq!(
+            available
+                .iter()
+                .map(|result| result.item_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tribute_available"]
+        );
+    }
+
+    #[test]
+    fn ranked_search_falls_back_to_typo_corrections() {
+        let temp_dir = TempDir::new().unwrap();
+        let vault = ranked_vault(&temp_dir);
+        assert_eq!(
+            vault
+                .search("youre song", 10, None)
+                .first()
+                .map(|r| r.item_id.as_str()),
+            Some("elton")
+        );
+    }
+
+    #[test]
+    fn schema_two_index_keeps_the_previous_ranking() {
+        let temp_dir = TempDir::new().unwrap();
+        let vault = ranked_vault(&temp_dir);
+        {
+            let conn = vault.write_conn.lock().unwrap();
+            Fts5LevenshteinSearchVault::set_metadata(
+                &conn,
+                "active_search_schema_version",
+                &LEGACY_SEARCH_INDEX_SCHEMA_VERSION.to_string(),
+            )
+            .unwrap();
+            assert!(!Fts5LevenshteinSearchVault::has_ranked_layout(&conn));
+        }
+        let results = vault.search("your song", 10, None);
+        assert!(results.iter().any(|result| result.item_id == "elton"));
+    }
+
+    #[test]
+    fn items_added_after_a_build_keep_their_popularity() {
+        let temp_dir = TempDir::new().unwrap();
+        let vault = ranked_vault(&temp_dir);
+        vault
+            .upsert_items(&[SearchIndexItem {
+                id: "late".into(),
+                name: "Your Song".into(),
+                item_type: HashedItemType::Track,
+                additional_text: vec!["artist:Late Legend".into()],
+                popularity: 95,
+            }])
+            .unwrap();
+        vault
+            .upsert_items(&[SearchIndexItem {
+                id: "late_twin".into(),
+                name: "Your Song".into(),
+                item_type: HashedItemType::Track,
+                additional_text: vec!["artist:Late Twin".into()],
+                popularity: 95,
+            }])
+            .unwrap();
+        let results = vault.search("your song", 10, Some(vec![HashedItemType::Track]));
+        let leading: HashSet<_> = results
+            .iter()
+            .take(2)
+            .map(|result| result.item_id.as_str())
+            .collect();
+        assert_eq!(leading, HashSet::from(["late", "late_twin"]));
+
+        let conn = vault.read_conn.lock().unwrap();
+        let rowids: Vec<i64> = conn
+            .prepare("SELECT rowid FROM search_index WHERE item_id IN ('late', 'late_twin')")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rowids.len(), 2);
+        for rowid in rowids {
+            assert_eq!(row_layout::popularity(rowid), 95);
+            assert_eq!(row_layout::item_type(rowid), Some(HashedItemType::Track));
+            assert!(rowid & ((1 << 43) - 1) >= row_layout::LATE_POSITION_START);
+        }
+    }
+
+    fn browse_vault(temp_dir: &TempDir) -> Fts5LevenshteinSearchVault {
+        use SearchableContentType::{Album, Track};
+        let items = vec![
+            ranked_item(
+                "gould_81",
+                "Goldberg Variations, BWV 988",
+                Album,
+                "Glenn Gould",
+                70,
+            ),
+            ranked_item("obscure", "Goldberg Variations", Album, "Nobody", 0),
+            ranked_item(
+                "gould_55",
+                "Goldberg Variations (1955)",
+                Album,
+                "Glenn Gould",
+                50,
+            ),
+            ranked_item(
+                "bach_box",
+                "Bach Box",
+                Album,
+                "Goldberg Variations Ensemble",
+                90,
+            ),
+            ranked_item(
+                "track",
+                "Goldberg Variations: Aria",
+                Track,
+                "Glenn Gould",
+                99,
+            ),
+            ranked_item(
+                "murray_available",
+                "The Goldberg Variations",
+                Album,
+                "Murray Perahia",
+                40,
+            ),
+        ];
+        Fts5LevenshteinSearchVault::new(
+            Arc::new(MockCatalogStore::new(items)),
+            &temp_dir.path().join("search.db"),
+            &crate::backup::DbRegistry::new(),
+        )
+        .unwrap()
+    }
+
+    fn browse_all(
+        vault: &Fts5LevenshteinSearchVault,
+        query: &str,
+        item_type: HashedItemType,
+        page_size: usize,
+        available_only: bool,
+    ) -> (Vec<String>, usize) {
+        let mut ids = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut pages = 0;
+        loop {
+            let page = vault
+                .browse_index(
+                    query,
+                    item_type,
+                    cursor.as_deref(),
+                    page_size,
+                    available_only,
+                )
+                .unwrap();
+            pages += 1;
+            assert!(page.items.len() <= page_size);
+            ids.extend(page.items.into_iter().map(|item| item.item_id));
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+            assert!(pages < 50, "browse did not terminate");
+        }
+        (ids, pages)
+    }
+
+    #[test]
+    fn browse_lists_every_match_title_first_most_popular_first() {
+        let temp_dir = TempDir::new().unwrap();
+        let vault = browse_vault(&temp_dir);
+        let expected = vec![
+            "gould_81",
+            "gould_55",
+            "murray_available",
+            "obscure",
+            "bach_box",
+        ];
+        for page_size in [1, 2, 3, 10] {
+            let (ids, _) = browse_all(
+                &vault,
+                "goldberg variations",
+                HashedItemType::Album,
+                page_size,
+                false,
+            );
+            assert_eq!(ids, expected, "page size {page_size}");
+        }
+        let (tracks, _) = browse_all(
+            &vault,
+            "goldberg variations",
+            HashedItemType::Track,
+            10,
+            false,
+        );
+        assert_eq!(tracks, vec!["track"]);
+        let (available, _) = browse_all(
+            &vault,
+            "goldberg variations",
+            HashedItemType::Album,
+            10,
+            true,
+        );
+        assert_eq!(available, vec!["murray_available"]);
+        assert!(vault
+            .browse_index("goldberg", HashedItemType::Album, Some("x:1"), 10, false)
+            .is_err());
+        assert!(vault
+            .browse_index("", HashedItemType::Album, None, 10, false)
+            .unwrap()
+            .items
+            .is_empty());
+    }
+
+    #[test]
+    fn browse_still_lists_everything_on_a_schema_two_index() {
+        let temp_dir = TempDir::new().unwrap();
+        let vault = browse_vault(&temp_dir);
+        {
+            let conn = vault.write_conn.lock().unwrap();
+            Fts5LevenshteinSearchVault::set_metadata(
+                &conn,
+                "active_search_schema_version",
+                &LEGACY_SEARCH_INDEX_SCHEMA_VERSION.to_string(),
+            )
+            .unwrap();
+        }
+        let (ids, _) = browse_all(
+            &vault,
+            "goldberg variations",
+            HashedItemType::Album,
+            2,
+            false,
+        );
+        let found: HashSet<_> = ids.iter().map(String::as_str).collect();
+        assert_eq!(ids.len(), 5);
+        assert_eq!(
+            found,
+            HashSet::from([
+                "gould_81",
+                "gould_55",
+                "murray_available",
+                "obscure",
+                "bach_box"
+            ])
+        );
+        assert_eq!(ids.last().map(String::as_str), Some("bach_box"));
+    }
+
     #[test]
     fn read_only_vault_serves_an_existing_index() {
         let temp_dir = TempDir::new().unwrap();
@@ -4374,6 +5283,7 @@ mod tests {
             content_type: SearchableContentType::Track,
             additional_text: vec!["artist:Elton John".into()],
             is_available: true,
+            popularity: 0,
         }];
         drop(
             Fts5LevenshteinSearchVault::new(
@@ -4403,6 +5313,7 @@ mod tests {
                 content_type: SearchableContentType::Artist,
                 additional_text: vec![],
                 is_available: true,
+                popularity: 0,
             },
             SearchableItem {
                 id: "available".into(),
@@ -4410,6 +5321,7 @@ mod tests {
                 content_type: SearchableContentType::Track,
                 additional_text: vec![],
                 is_available: true,
+                popularity: 0,
             },
             SearchableItem {
                 id: "missing".into(),
@@ -4417,6 +5329,7 @@ mod tests {
                 content_type: SearchableContentType::Track,
                 additional_text: vec![],
                 is_available: false,
+                popularity: 0,
             },
         ];
         let vault = Fts5LevenshteinSearchVault::new(
@@ -4473,6 +5386,7 @@ mod tests {
             content_type: SearchableContentType::Album,
             additional_text: vec!["artist:Chopin".into()],
             is_available: true,
+            popularity: 0,
         }])));
         for _ in 0..100 {
             if vault.get_stats().state == IndexState::Ready {
@@ -4487,7 +5401,7 @@ mod tests {
         assert_eq!(
             Fts5LevenshteinSearchVault::get_metadata(&conn, "active_search_schema_version")
                 .as_deref(),
-            Some("2")
+            Some(SEARCH_INDEX_SCHEMA_VERSION.to_string().as_str())
         );
     }
 
@@ -4504,6 +5418,7 @@ mod tests {
             content_type: SearchableContentType::Track,
             additional_text: vec![],
             is_available: true,
+            popularity: 0,
         };
         {
             let conn = vault.write_conn.lock().unwrap();
@@ -4511,11 +5426,11 @@ mod tests {
             let mut stmt = conn
                 .prepare(
                     "INSERT INTO search_index_building
-                 (item_id,item_type,display_name,primary_name,artist_text,album_text,extra_text)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                 (rowid,item_id,item_type,display_name,primary_name,artist_text,album_text,extra_text)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
                 )
                 .unwrap();
-            Fts5LevenshteinSearchVault::insert_searchable_item(&mut stmt, &baseline).unwrap();
+            Fts5LevenshteinSearchVault::insert_searchable_item(&mut stmt, &baseline, 1).unwrap();
             drop(stmt);
             Fts5LevenshteinSearchVault::set_metadata(&conn, "build_in_progress", "true").unwrap();
         }
@@ -4525,6 +5440,7 @@ mod tests {
                 name: "Mutation Étude".into(),
                 item_type: HashedItemType::Track,
                 additional_text: vec!["artist:Chopin".into()],
+                popularity: 0,
             }])
             .unwrap();
         {
@@ -4535,6 +5451,7 @@ mod tests {
                 content_type: SearchableContentType::Track,
                 additional_text: vec!["artist:Chopin".into()],
                 is_available: true,
+                popularity: 0,
             };
             Fts5LevenshteinSearchVault::activate_built_index(&conn, &[baseline, mutation]).unwrap();
         }

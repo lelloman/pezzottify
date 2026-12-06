@@ -538,7 +538,8 @@ impl CatalogStore for SqliteCatalogStore {
         let mut artist_stmt = conn.prepare(
             "SELECT a.id, a.name, a.artist_available,
                     COALESCE((SELECT group_concat(ag.genre, char(31))
-                              FROM artist_genres ag WHERE ag.artist_rowid = a.rowid), '')
+                              FROM artist_genres ag WHERE ag.artist_rowid = a.rowid), ''),
+                    a.popularity AS item_popularity
              FROM artists a ORDER BY a.popularity DESC",
         )?;
         let artist_iter = artist_stmt.query_map([], |row| {
@@ -547,11 +548,12 @@ impl CatalogStore for SqliteCatalogStore {
                 row.get::<_, String>(1)?,
                 row.get::<_, i32>(2)? != 0,
                 row.get::<_, String>(3)?,
+                row.get::<_, i64>("item_popularity")?,
             ))
         })?;
 
         for result in artist_iter {
-            let (id, name, is_available, genres) = result?;
+            let (id, name, is_available, genres, popularity) = result?;
             items.push(SearchableItem {
                 id,
                 name,
@@ -562,6 +564,7 @@ impl CatalogStore for SqliteCatalogStore {
                     .map(|genre| format!("extra:{genre}"))
                     .collect(),
                 is_available,
+                popularity: popularity.clamp(0, 100) as u8,
             });
         }
         info!("Loaded {} artists for indexing", items.len());
@@ -571,7 +574,8 @@ impl CatalogStore for SqliteCatalogStore {
                     COALESCE((SELECT group_concat(ar.name, char(31))
                               FROM artist_albums aa
                               JOIN artists ar ON ar.rowid = aa.artist_rowid
-                              WHERE aa.album_rowid = al.rowid), '')
+                              WHERE aa.album_rowid = al.rowid), ''),
+                    al.popularity AS item_popularity
              FROM albums al ORDER BY al.popularity DESC",
         )?;
         let album_iter = album_stmt.query_map([], |row| {
@@ -583,12 +587,13 @@ impl CatalogStore for SqliteCatalogStore {
                 row.get::<_, String>(1)?,
                 is_available,
                 row.get::<_, String>(3)?,
+                row.get::<_, i64>("item_popularity")?,
             ))
         })?;
 
         let album_start = items.len();
         for result in album_iter {
-            let (id, name, is_available, artists) = result?;
+            let (id, name, is_available, artists, popularity) = result?;
             items.push(SearchableItem {
                 id,
                 name,
@@ -599,6 +604,7 @@ impl CatalogStore for SqliteCatalogStore {
                     .map(|artist| format!("artist:{artist}"))
                     .collect(),
                 is_available,
+                popularity: popularity.clamp(0, 100) as u8,
             });
         }
         info!("Loaded {} albums for indexing", items.len() - album_start);
@@ -608,7 +614,8 @@ impl CatalogStore for SqliteCatalogStore {
                     COALESCE((SELECT group_concat(ar.name, char(31))
                               FROM track_artists ta
                               JOIN artists ar ON ar.rowid = ta.artist_rowid
-                              WHERE ta.track_rowid = t.rowid), '')
+                              WHERE ta.track_rowid = t.rowid), ''),
+                    t.popularity AS item_popularity
              FROM tracks t JOIN albums al ON al.rowid = t.album_rowid
              ORDER BY t.popularity DESC",
         )?;
@@ -619,12 +626,13 @@ impl CatalogStore for SqliteCatalogStore {
                 row.get::<_, i32>(2)? != 0,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
+                row.get::<_, i64>("item_popularity")?,
             ))
         })?;
 
         let track_start = items.len();
         for result in track_iter {
-            let (id, name, is_available, album, artists) = result?;
+            let (id, name, is_available, album, artists, popularity) = result?;
             let mut additional_text: Vec<String> = artists
                 .split('\u{1f}')
                 .filter(|artist| !artist.is_empty())
@@ -637,6 +645,7 @@ impl CatalogStore for SqliteCatalogStore {
                 content_type: SearchableContentType::Track,
                 additional_text,
                 is_available,
+                popularity: popularity.clamp(0, 100) as u8,
             });
         }
         info!("Loaded {} tracks for indexing", items.len() - track_start);
@@ -663,7 +672,8 @@ impl CatalogStore for SqliteCatalogStore {
                 let mut stmt = conn.prepare(
                     "SELECT a.rowid, a.id, a.name, a.artist_available,
                             COALESCE((SELECT group_concat(ag.genre, char(31))
-                                      FROM artist_genres ag WHERE ag.artist_rowid = a.rowid), '')
+                                      FROM artist_genres ag WHERE ag.artist_rowid = a.rowid), ''),
+                            a.popularity AS item_popularity
                      FROM artists a WHERE a.rowid > ?1 ORDER BY a.rowid LIMIT ?2",
                 )?;
                 let rows = stmt.query_map(params![after_rowid, limit], |row| {
@@ -680,6 +690,7 @@ impl CatalogStore for SqliteCatalogStore {
                                 .map(|genre| format!("extra:{genre}"))
                                 .collect(),
                             is_available: row.get::<_, i32>(3)? != 0,
+                            popularity: row.get::<_, i64>("item_popularity")?.clamp(0, 100) as u8,
                         },
                     ))
                 })?;
@@ -691,7 +702,8 @@ impl CatalogStore for SqliteCatalogStore {
                             COALESCE((SELECT group_concat(ar.name, char(31))
                                       FROM artist_albums aa
                                       JOIN artists ar ON ar.rowid = aa.artist_rowid
-                                      WHERE aa.album_rowid = al.rowid), '')
+                                      WHERE aa.album_rowid = al.rowid), ''),
+                            al.popularity AS item_popularity
                      FROM albums al WHERE al.rowid > ?1 ORDER BY al.rowid LIMIT ?2",
                 )?;
                 let rows = stmt.query_map(params![after_rowid, limit], |row| {
@@ -709,6 +721,7 @@ impl CatalogStore for SqliteCatalogStore {
                                 .map(|artist| format!("artist:{artist}"))
                                 .collect(),
                             is_available: availability != "missing",
+                            popularity: row.get::<_, i64>("item_popularity")?.clamp(0, 100) as u8,
                         },
                     ))
                 })?;
@@ -720,7 +733,8 @@ impl CatalogStore for SqliteCatalogStore {
                             COALESCE((SELECT group_concat(ar.name, char(31))
                                       FROM track_artists ta
                                       JOIN artists ar ON ar.rowid = ta.artist_rowid
-                                      WHERE ta.track_rowid = t.rowid), '')
+                                      WHERE ta.track_rowid = t.rowid), ''),
+                            t.popularity AS item_popularity
                      FROM tracks t JOIN albums al ON al.rowid = t.album_rowid
                      WHERE t.rowid > ?1 ORDER BY t.rowid LIMIT ?2",
                 )?;
@@ -741,6 +755,7 @@ impl CatalogStore for SqliteCatalogStore {
                             content_type,
                             additional_text,
                             is_available: row.get::<_, i32>(3)? != 0,
+                            popularity: row.get::<_, i64>("item_popularity")?.clamp(0, 100) as u8,
                         },
                     ))
                 })?;
@@ -767,7 +782,8 @@ impl CatalogStore for SqliteCatalogStore {
                 let mut stmt = conn.prepare(
                     "SELECT a.rowid, a.id, a.name,
                             COALESCE((SELECT group_concat(ag.genre, char(31))
-                                      FROM artist_genres ag WHERE ag.artist_rowid = a.rowid), '')
+                                      FROM artist_genres ag WHERE ag.artist_rowid = a.rowid), ''),
+                            a.popularity AS item_popularity
                      FROM artists a INDEXED BY idx_artists_available
                      WHERE a.artist_available = 1 AND a.rowid > ?1
                      ORDER BY a.rowid LIMIT ?2",
@@ -786,6 +802,7 @@ impl CatalogStore for SqliteCatalogStore {
                                 .map(|genre| format!("extra:{genre}"))
                                 .collect(),
                             is_available: true,
+                            popularity: row.get::<_, i64>("item_popularity")?.clamp(0, 100) as u8,
                         },
                     ))
                 })?;
@@ -797,7 +814,8 @@ impl CatalogStore for SqliteCatalogStore {
                             COALESCE((SELECT group_concat(ar.name, char(31))
                                       FROM artist_albums aa
                                       JOIN artists ar ON ar.rowid = aa.artist_rowid
-                                      WHERE aa.album_rowid = al.rowid), '')
+                                      WHERE aa.album_rowid = al.rowid), ''),
+                            al.popularity AS item_popularity
                      FROM albums al INDEXED BY idx_albums_availability
                      WHERE al.album_availability IN ('complete', 'partial') AND al.rowid > ?1
                      ORDER BY al.rowid LIMIT ?2",
@@ -816,6 +834,7 @@ impl CatalogStore for SqliteCatalogStore {
                                 .map(|artist| format!("artist:{artist}"))
                                 .collect(),
                             is_available: true,
+                            popularity: row.get::<_, i64>("item_popularity")?.clamp(0, 100) as u8,
                         },
                     ))
                 })?;
@@ -827,7 +846,8 @@ impl CatalogStore for SqliteCatalogStore {
                             COALESCE((SELECT group_concat(ar.name, char(31))
                                       FROM track_artists ta
                                       JOIN artists ar ON ar.rowid = ta.artist_rowid
-                                      WHERE ta.track_rowid = t.rowid), '')
+                                      WHERE ta.track_rowid = t.rowid), ''),
+                            t.popularity AS item_popularity
                      FROM tracks t INDEXED BY idx_tracks_available
                      JOIN albums al ON al.rowid = t.album_rowid
                      WHERE t.track_available = 1 AND t.rowid > ?1
@@ -850,6 +870,7 @@ impl CatalogStore for SqliteCatalogStore {
                             content_type,
                             additional_text,
                             is_available: true,
+                            popularity: row.get::<_, i64>("item_popularity")?.clamp(0, 100) as u8,
                         },
                     ))
                 })?;

@@ -11,7 +11,14 @@
         {{ filter.label }}
       </button>
     </div>
-    <p v-if="error" class="state" role="alert">
+    <!-- One type selected: page through every match of it. -->
+    <SearchBrowse
+      v-if="browseType"
+      :query="query"
+      :type="browseType"
+      :excludeUnavailable="excludeUnavailable"
+    />
+    <p v-else-if="error" class="state" role="alert">
       Search could not be completed. Please try again.
     </p>
     <p v-else-if="loading && !items.length" class="state" role="status">
@@ -28,13 +35,7 @@
       <section v-if="songs.length">
         <div class="sectionHeader">
           <h2>Songs</h2>
-          <button
-            v-if="songs.length > 4"
-            type="button"
-            @click="setFilter('track')"
-          >
-            Show all
-          </button>
+          <button type="button" @click="setFilter('track')">Show all</button>
         </div>
         <div v-for="song in songs.slice(0, 4)" :key="song.id" class="songRow">
           <QueueTrackRow
@@ -48,6 +49,7 @@
     </div>
     <section
       v-if="
+        !browseType &&
         activeFilter !== 'all' &&
         selectedTypes.includes('track') &&
         songs.length
@@ -63,7 +65,16 @@
       </div>
     </section>
     <section v-for="group in groups" :key="group.type">
-      <h2>{{ group.title }}</h2>
+      <div class="sectionHeader">
+        <h2>{{ group.title }}</h2>
+        <button
+          v-if="activeFilter === 'all'"
+          type="button"
+          @click="setFilter(group.type.toLowerCase())"
+        >
+          Show all
+        </button>
+      </div>
       <div class="cards">
         <SearchEntityCard
           v-for="result in group.items"
@@ -73,7 +84,9 @@
       </div>
     </section>
     <p
-      v-if="items.length && activeFilter !== 'all' && !filteredCount"
+      v-if="
+        !browseType && items.length && activeFilter !== 'all' && !filteredCount
+      "
       class="state"
       role="status"
     >
@@ -89,7 +102,10 @@ import { usePlaybackStore } from "@/store/playback";
 import QueueTrackRow from "../common/QueueTrackRow.vue";
 import TrackContextMenu from "../common/contextmenu/TrackContextMenu.vue";
 import SearchEntityCard from "./SearchEntityCard.vue";
+import SearchBrowse from "./SearchBrowse.vue";
 const props = defineProps({
+  query: { type: String, default: "" },
+  excludeUnavailable: Boolean,
   items: { type: Array, default: () => [] },
   primary: Object,
   loading: Boolean,
@@ -113,6 +129,12 @@ const selectedTypes = computed(() =>
 const activeFilter = computed(() =>
   selectedTypes.value.length === 3 ? "all" : selectedTypes.value.join(","),
 );
+// Browse mode needs a query and exactly one type.
+const browseType = computed(() =>
+  props.query.trim() && selectedTypes.value.length === 1
+    ? selectedTypes.value[0]
+    : null,
+);
 const setFilter = (value) => {
   const query = { ...route.query };
   if (value === "all") delete query.type;
@@ -128,7 +150,11 @@ const groups = computed(() =>
     { type: "Album", title: "Albums" },
     { type: "Artist", title: "Artists" },
   ]
-    .filter((group) => selectedTypes.value.includes(group.type.toLowerCase()))
+    .filter(
+      (group) =>
+        !browseType.value &&
+        selectedTypes.value.includes(group.type.toLowerCase()),
+    )
     .map((group) => ({
       ...group,
       items: props.items.filter((item) => item.type === group.type),

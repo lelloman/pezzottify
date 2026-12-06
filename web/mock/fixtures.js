@@ -100,6 +100,7 @@ export const genres = [...new Set(artists.flatMap((a) => a.genres))].map(
 export const screens = [
   ["Home", "/"],
   ["Search", "/search/Light"],
+  ["Search albums", "/search/Light?type=album"],
   ["Album", "/album/album-1"],
   ["Missing album", "/album/album-12"],
   ["Artist", "/artist/artist-1"],
