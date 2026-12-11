@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The TV build plays what other devices send it, so it has its own name
+         in the launcher and in the store, apart from the Pezzottify phone app. -->
+    <string name="app_name">Pezzottify Speaker</string>
+</resources>
