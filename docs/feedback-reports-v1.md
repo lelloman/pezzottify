@@ -220,11 +220,9 @@ at its original server; it is never retargeted to a newly selected account.
 
 The form shows submitted report IDs and a refreshable, paginated owner status list.
 English and Italian UI explain local deletion versus already submitted reports,
-size/quota/capacity errors, and privacy limitations. Builds use the source revision
-in `simple-android-assistant.rev`, provisioned by
-`scripts/checkout-simple-android-assistant.sh`, with an explicit
-`-PassistantCheckout=/path/to/checkout` override for development. Composite dependency
-substitution avoids requiring publication of the historical JitPack pin.
+size/quota/capacity errors, and privacy limitations. Builds use the JitPack commit
+build pinned by `simpleAndroidAssistant` in `android/gradle/libs.versions.toml`;
+`--include-build` tries unpublished library changes during development.
 See [qualification and rollout gates](feedback-qualification.md) for test coverage,
 remaining Android/device checks and the separately authorized rollout sequence.
 
