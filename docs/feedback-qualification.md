@@ -63,8 +63,8 @@ npm run test:worker
 ```
 
 Android requires the pinned assistant/Paravoid/Androidoscopy source/artifacts,
-JDK 17, Android SDK/NDK and native build tooling described in
-`.github/workflows/android.yml`. Use that workflow's exact build and lint commands:
+JDK 21, Android SDK/NDK and native build tooling described in
+`.forgejo/workflows/android.yml`. Use that workflow's exact build and lint commands:
 
 ```sh
 ./gradlew --no-parallel --max-workers=2 \
