@@ -30,19 +30,14 @@ To try unpublished Paravoid changes, publish a pushed revision to Fucina (see
 paravoid-android's `release-tests/FUCINA.md`) or use Gradle's `--include-build`
 for a one-off local build; do not commit a path to a Paravoid checkout.
 
-Use the exact assistant revision in `../simple-android-assistant.rev`; an older
-local checkout can fail both normal and shell compilation. No credentials or release
-signing files are included in this branch.
+No credentials or release signing files are included in this branch.
 
 ```sh
 ANDROID_HOME=/path/to/sdk ./gradlew \
-  :app:assembleNormalPhoneDebug :app:assembleParavoidAndroidPhoneDebug \
-  -PassistantCheckout=/path/to/pinned/simple-android-assistant \
-  -PassistantAbis=x86_64
+  :app:assembleNormalPhoneDebug :app:assembleParavoidAndroidPhoneDebug
 ```
 
-The ABI override above is for an x86_64 emulator. Omit it to build all supported
-assistant ABIs for a phone. The normal app keeps minSdk 24; the experiment uses
+The normal app keeps minSdk 24; the experiment uses
 minSdk 30. The normal app depends only on Paravoid's API/base Application class;
 the shell runtime is a `paravoidAndroidImplementation` dependency.
 
@@ -53,8 +48,6 @@ production-signed release. Normal builds do not expose this test build type.
 ```sh
 ANDROID_HOME=/path/to/sdk ./gradlew \
   :app:assembleParavoidAndroidPhoneParavoidTestRelease \
-  -PassistantCheckout=/path/to/pinned/simple-android-assistant \
-  -PassistantAbis=arm64-v8a \
   -PconnectionPropertiesFile=/path/to/original/android/local.properties
 ```
 

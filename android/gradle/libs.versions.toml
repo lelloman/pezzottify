@@ -39,7 +39,7 @@ zxing = "3.5.3"
 work = "2.10.1"
 unifiedpushConnector = "3.3.5"
 tinkAndroid = "1.23.0"
-simpleAndroidAssistant = "6338ddebc84807c0743d5c73392a084e3ad1ab33"
+simpleAndroidAssistant = "1b1d53e3bc"
 # A paravoid-android commit (12 characters) published to Fucina, here the build of it made
 # with Gradle 9 and build-tools 36.0.0 (-gradle9-bt36): the Groovy plugins must be compiled
 # by the same Gradle major as this build (Gradle 9 runs Groovy 4), and the runtime classes

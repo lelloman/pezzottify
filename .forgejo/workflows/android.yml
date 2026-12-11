@@ -16,8 +16,6 @@ on:
     branches: [master]
     paths:
       - "android/**"
-      - "simple-android-assistant.rev"
-      - "scripts/checkout-simple-android-assistant.sh"
       - "scripts/fetch-robolectric-runtimes.sh"
       - "scripts/gradle-maven-central-mirror.init.gradle"
       - ".forgejo/workflows/android.yml"
@@ -25,8 +23,6 @@ on:
     branches: [master]
     paths:
       - "android/**"
-      - "simple-android-assistant.rev"
-      - "scripts/checkout-simple-android-assistant.sh"
       - "scripts/fetch-robolectric-runtimes.sh"
       - "scripts/gradle-maven-central-mirror.init.gradle"
       - ".forgejo/workflows/android.yml"
@@ -149,12 +145,6 @@ jobs:
         run: |
           mkdir -p ~/.gradle/init.d
           cp scripts/gradle-maven-central-mirror.init.gradle ~/.gradle/init.d/
-
-      - name: Check out pinned dependencies
-        working-directory: .
-        run: |
-          set -eu
-          bash scripts/checkout-simple-android-assistant.sh
 
       - name: Fetch Robolectric runtimes
         working-directory: .

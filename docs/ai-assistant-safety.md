@@ -38,7 +38,7 @@ The app supports an explicit local composite build for testing before publicatio
 
 ```sh
 cd android
-./gradlew -PassistantCheckout=/tmp/simple-android-assistant-safety \
+./gradlew --include-build /tmp/simple-android-assistant-safety \
   :app:compileNormalPhoneDebugKotlin :ui:testDebugUnitTest :domain:test
 ```
 
