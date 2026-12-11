@@ -2740,29 +2740,24 @@ impl Fts5LevenshteinSearchVault {
             .is_some_and(|version| version >= SEARCH_INDEX_SCHEMA_VERSION)
     }
 
-    /// Matches of one type, either most popular first (row id order, which
-    /// FTS5 walks and stops early) or best text match first (bm25, which
-    /// scores every match in the row id range).
-    #[allow(clippy::too_many_arguments)]
+    /// The most popular matches of one type. FTS5 walks matches in row id
+    /// order, which is popularity order, and stops at the limit.
+    ///
+    /// No pass ranks by bm25: its IDF reads the whole index's list of every
+    /// query word, ignoring the row id range, which costs seconds for
+    /// common words like "the" whatever the number of matches.
     fn ranked_rows(
         conn: &Connection,
         index_table: &str,
         expression: &str,
         item_type: HashedItemType,
-        min_popularity: u8,
-        by_text: bool,
         limit: usize,
     ) -> Vec<RankedRow> {
-        let (low, high) = row_layout::range(item_type, min_popularity);
-        let order = if by_text {
-            "AND rank MATCH 'bm25(0.0, 0.0, 0.0, 10.0, 6.0, 3.0, 1.0)' ORDER BY rank"
-        } else {
-            "ORDER BY rowid"
-        };
+        let (low, high) = row_layout::range(item_type, 0);
         let sql = format!(
             "SELECT rowid, item_id, display_name, artist_text, album_text
              FROM {index_table}
-             WHERE {index_table} MATCH ?1 AND rowid BETWEEN ?2 AND ?3 {order}
+             WHERE {index_table} MATCH ?1 AND rowid BETWEEN ?2 AND ?3 ORDER BY rowid
              LIMIT ?4"
         );
         let rows = conn.prepare_cached(&sql).and_then(|mut stmt| {
@@ -2789,8 +2784,9 @@ impl Fts5LevenshteinSearchVault {
         }
     }
 
-    /// Quick search on a schema 3 index: gather candidates per type by
-    /// popularity and by text match, then score them with `quick_rank`.
+    /// Quick search on a schema 3 index: gather the most popular candidates
+    /// per type for several text match tiers, then score them with
+    /// `quick_rank`.
     #[allow(clippy::too_many_arguments)]
     fn search_ranked(
         &self,
@@ -2811,18 +2807,10 @@ impl Fts5LevenshteinSearchVault {
         });
         let tokens: Vec<&str> = normalized.split_whitespace().collect();
         let mut rows: HashMap<i64, RankedRow> = HashMap::new();
-        let mut collect = |expression: &str, min_popularity: u8, by_text: bool, limit: usize| {
+        let mut collect = |expression: &str, limit: usize| {
             let mut found = 0;
             for item_type in &types {
-                for row in Self::ranked_rows(
-                    conn,
-                    index_table,
-                    expression,
-                    *item_type,
-                    min_popularity,
-                    by_text,
-                    limit,
-                ) {
+                for row in Self::ranked_rows(conn, index_table, expression, *item_type, limit) {
                     found += 1;
                     rows.entry(row.rowid).or_insert(row);
                 }
@@ -2831,34 +2819,30 @@ impl Fts5LevenshteinSearchVault {
         };
 
         let mut queries: Vec<(String, f64)> = vec![(normalized.to_string(), 0.0)];
+        let phrase = Self::fts_phrase(normalized);
+        // Titles starting with the query: the exact title and title prefix
+        // tiers, which a common query's many popular partial matches would
+        // otherwise crowd out.
+        collect(
+            &format!("primary_name : ^ {phrase}"),
+            RANKED_POPULAR_PER_TYPE,
+        );
         if explicit_phrase {
-            let phrase = Self::fts_phrase(normalized);
-            collect(&phrase, 0, false, RANKED_POPULAR_PER_TYPE);
-            collect(
-                &phrase,
-                RANKED_TEXT_MIN_POPULARITY,
-                true,
-                RANKED_TEXT_PER_TYPE,
-            );
+            collect(&phrase, RANKED_POPULAR_PER_TYPE);
         } else {
             let all_words = tokens
                 .iter()
                 .map(|token| Self::fts_phrase(token))
                 .collect::<Vec<_>>()
                 .join(" AND ");
-            collect(
-                &format!("primary_name : {}", Self::fts_phrase(normalized)),
-                0,
-                false,
-                RANKED_POPULAR_PER_TYPE,
-            );
-            let all_words_found = collect(&all_words, 0, false, RANKED_POPULAR_PER_TYPE);
-            collect(
-                &all_words,
-                RANKED_TEXT_MIN_POPULARITY,
-                true,
-                RANKED_TEXT_PER_TYPE,
-            );
+            collect(&format!("primary_name : {phrase}"), RANKED_POPULAR_PER_TYPE);
+            if tokens.len() > 1 {
+                collect(
+                    &format!("primary_name : ({all_words})"),
+                    RANKED_POPULAR_PER_TYPE,
+                );
+            }
+            let all_words_found = collect(&all_words, RANKED_POPULAR_PER_TYPE);
 
             // Fallbacks for when the words as typed find little.
             let scarce = all_words_found < RANKED_POPULAR_PER_TYPE * types.len();
@@ -2878,7 +2862,7 @@ impl Fts5LevenshteinSearchVault {
                         .map(|variant| Self::fts_phrase(variant))
                         .collect::<Vec<_>>()
                         .join(" OR ");
-                    collect(&expression, 0, false, RANKED_FALLBACK_PER_TYPE);
+                    collect(&expression, RANKED_FALLBACK_PER_TYPE);
                     for variant in variants {
                         queries.push((variant, RANKED_TYPO_PENALTY));
                     }
@@ -2892,7 +2876,7 @@ impl Fts5LevenshteinSearchVault {
                         .map(|token| Self::fts_phrase(token))
                         .collect();
                     if !terms.is_empty() {
-                        collect(&terms.join(" OR "), 0, false, RANKED_FALLBACK_PER_TYPE);
+                        collect(&terms.join(" OR "), RANKED_FALLBACK_PER_TYPE);
                     }
                 }
             }
@@ -3137,14 +3121,8 @@ const EXPANDED_MAX_VARIANTS: usize = 16;
 /// pass: ranking them costs seconds and their partial matches are noise.
 const ANY_TOKEN_MAX_MATCHES: usize = 100_000;
 
-/// Schema 3 search: most popular matches taken per type from each
-/// popularity-ordered pass.
+/// Schema 3 search: most popular matches taken per type from each pass.
 const RANKED_POPULAR_PER_TYPE: usize = 100;
-/// Best text matches taken per type.
-const RANKED_TEXT_PER_TYPE: usize = 120;
-/// The text-ordered pass only scores items at least this popular (about a
-/// fifth of the catalog); popularity-ordered passes cover the rest.
-const RANKED_TEXT_MIN_POPULARITY: u8 = 1;
 /// Matches taken per type from the typo and any-word fallbacks.
 const RANKED_FALLBACK_PER_TYPE: usize = 40;
 /// Score removed when a candidate only matches a typo-corrected query.
@@ -5045,6 +5023,34 @@ mod tests {
                 .map(|r| r.item_id.as_str()),
             Some("elton")
         );
+    }
+
+    #[test]
+    fn ranked_search_finds_an_exact_title_under_many_popular_partial_matches() {
+        use SearchableContentType::Album;
+        let temp_dir = TempDir::new().unwrap();
+        // More popular albums containing "love" than one popularity pass takes.
+        let mut items: Vec<SearchableItem> = (0..RANKED_POPULAR_PER_TYPE + 20)
+            .map(|index| {
+                ranked_item(
+                    &format!("partial_{index}"),
+                    &format!("Songs of Love {index}"),
+                    Album,
+                    "Someone",
+                    80,
+                )
+            })
+            .collect();
+        items.push(ranked_item("exact", "Love", Album, "The Beatles", 40));
+        let vault = Fts5LevenshteinSearchVault::new(
+            Arc::new(MockCatalogStore::new(items)),
+            &temp_dir.path().join("search.db"),
+            &crate::backup::DbRegistry::new(),
+        )
+        .unwrap();
+
+        let results = vault.search("love", 10, None);
+        assert_eq!(results.first().map(|r| r.item_id.as_str()), Some("exact"));
     }
 
     #[test]
