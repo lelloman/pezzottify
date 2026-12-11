@@ -44,6 +44,13 @@ const AVAILABLE_PREVIOUS_INDEX: &str = "search_index_available_previous";
 const AVAILABLE_INDEX_SCHEMA_VERSION: i64 = 1;
 const MAX_VOCABULARY_SOURCE_ROWS: usize = 500_000;
 const BUILD_CHECKPOINT_RETRIES: usize = 3;
+/// `previous_index_retained` value while a background thread deletes it.
+const PREVIOUS_PURGING: &str = "purging";
+/// Longest a previous-index deletion transaction holds the write lock; well
+/// under the connections' busy timeout.
+const PREVIOUS_PURGE_BATCH_TIME: std::time::Duration = std::time::Duration::from_millis(200);
+/// Attempts, a minute apart, before the purge waits for the next restart.
+const PREVIOUS_PURGE_ATTEMPTS: u32 = 30;
 const BUILD_CHECKPOINT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
@@ -230,6 +237,7 @@ impl Fts5LevenshteinSearchVault {
         // This allows searches to proceed while writes are happening
         let read_conn = Connection::open(db_path)?;
         crate::sqlite_persistence::configure_connection(&read_conn)?;
+        Self::start_previous_index_purge(&write_conn, db_path);
 
         // Check build state
         let build_in_progress = Self::get_metadata(&write_conn, "build_in_progress")
@@ -991,6 +999,11 @@ impl Fts5LevenshteinSearchVault {
         // FTS integrity checking is an explicit build-time option; here we only
         // verify that the enriched virtual table can be read before retaining
         // it through the healthy-restart rollback window.
+        let retained = Self::get_metadata(conn, "previous_index_retained");
+        if retained.as_deref() == Some(PREVIOUS_PURGING) {
+            // Partly deleted already: nothing to roll back to.
+            return Ok(());
+        }
         let active_is_healthy = Self::is_enriched_index(conn, ACTIVE_INDEX)?
             && conn
                 .query_row(
@@ -1039,23 +1052,131 @@ impl Fts5LevenshteinSearchVault {
             };
         }
 
-        match Self::get_metadata(conn, "previous_index_retained").as_deref() {
+        match retained.as_deref() {
             Some("pending_restart") => {
                 Self::set_metadata(conn, "previous_index_retained", "healthy_restart")?;
                 info!("Previous search index retained through healthy restart");
             }
             Some("healthy_restart") => {
-                conn.execute_batch(&format!("DROP TABLE {PREVIOUS_INDEX};"))?;
-                if Self::table_exists(conn, AVAILABLE_PREVIOUS_INDEX)? {
-                    conn.execute_batch(&format!("DROP TABLE {AVAILABLE_PREVIOUS_INDEX};"))?;
-                }
-                Self::delete_metadata(conn, "previous_index_retained")?;
-                Self::delete_metadata(conn, "previous_index_item_count")?;
-                info!("Removed previous search index after healthy restart");
+                // Dropping a full-catalog index reads every page of it: tens
+                // of gigabytes, which took 26 minutes on production. A
+                // background thread deletes it in short batches instead.
+                Self::set_metadata(conn, "previous_index_retained", PREVIOUS_PURGING)?;
+                info!("Previous search index will be removed in the background");
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// Start deleting the previous index in the background if startup
+    /// marked it for removal.
+    fn start_previous_index_purge(conn: &Connection, db_path: &Path) {
+        if Self::get_metadata(conn, "previous_index_retained").as_deref() != Some(PREVIOUS_PURGING)
+        {
+            return;
+        }
+        let db_path = db_path.to_path_buf();
+        std::thread::spawn(move || {
+            // Another writer can hold the lock past the busy timeout (a long
+            // build step, say); every committed batch stays deleted, so just
+            // try again a little later.
+            for attempt in 1..=PREVIOUS_PURGE_ATTEMPTS {
+                let result = Connection::open(&db_path)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|conn| {
+                        crate::sqlite_persistence::configure_connection(&conn)?;
+                        Self::purge_previous_index(&conn, PREVIOUS_PURGE_BATCH_TIME)
+                    });
+                match result {
+                    Ok(true) => return info!("Removed previous search index"),
+                    Ok(false) => {
+                        return info!("Stopped removing previous search index: it was replaced")
+                    }
+                    Err(error) => {
+                        warn!(%error, attempt, "Removing previous search index failed; retrying")
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+            warn!("Gave up removing previous search index; will retry on restart");
+        });
+    }
+
+    /// Delete the previous index's rows in transactions of about
+    /// `batch_time` each, so other writers only ever wait that long, then
+    /// drop its now empty tables. Returns false if the index stopped being
+    /// marked for removal, as when a new build retains its own previous
+    /// index under the same name.
+    fn purge_previous_index(conn: &Connection, batch_time: std::time::Duration) -> Result<bool> {
+        const ROWS_PER_STATEMENT: i64 = 200;
+        let tables: Vec<(String, bool)> = [PREVIOUS_INDEX, AVAILABLE_PREVIOUS_INDEX]
+            .iter()
+            .flat_map(|index| {
+                ["data", "content", "docsize", "idx"]
+                    .map(|suffix| (format!("{index}_{suffix}"), suffix == "idx"))
+            })
+            .collect();
+        loop {
+            conn.execute("BEGIN IMMEDIATE", [])?;
+            let batch = (|| -> Result<Option<bool>> {
+                if Self::get_metadata(conn, "previous_index_retained").as_deref()
+                    != Some(PREVIOUS_PURGING)
+                {
+                    return Ok(Some(false));
+                }
+                let started = std::time::Instant::now();
+                let mut deleted_any = false;
+                for (table, without_rowid) in &tables {
+                    if !Self::table_exists(conn, table)? {
+                        continue;
+                    }
+                    // FTS5's _idx table has no rowid; its key is (segid, term).
+                    let sql = if *without_rowid {
+                        format!(
+                            "DELETE FROM {table} WHERE (segid, term) IN
+                             (SELECT segid, term FROM {table} LIMIT ?1)"
+                        )
+                    } else {
+                        format!(
+                            "DELETE FROM {table} WHERE rowid IN
+                             (SELECT rowid FROM {table} LIMIT ?1)"
+                        )
+                    };
+                    // At least one statement per batch, so a batch always
+                    // makes progress however short `batch_time` is.
+                    while conn.execute(&sql, [ROWS_PER_STATEMENT])? > 0 {
+                        deleted_any = true;
+                        if started.elapsed() >= batch_time {
+                            return Ok(None);
+                        }
+                    }
+                }
+                if deleted_any {
+                    return Ok(None);
+                }
+                // Every table is empty, so dropping them is quick.
+                conn.execute_batch(&format!("DROP TABLE IF EXISTS {PREVIOUS_INDEX};"))?;
+                conn.execute_batch(&format!("DROP TABLE IF EXISTS {AVAILABLE_PREVIOUS_INDEX};"))?;
+                Self::delete_metadata(conn, "previous_index_retained")?;
+                Self::delete_metadata(conn, "previous_index_item_count")?;
+                Ok(Some(true))
+            })();
+            match batch {
+                Ok(done) => {
+                    conn.execute("COMMIT", [])?;
+                    if let Some(removed) = done {
+                        return Ok(removed);
+                    }
+                }
+                Err(error) => {
+                    let _ = conn.execute("ROLLBACK", []);
+                    return Err(error);
+                }
+            }
+            // Let waiting writers in between batches.
+            std::thread::sleep(batch_time / 2);
+        }
     }
 
     fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
@@ -5051,6 +5172,127 @@ mod tests {
 
         let results = vault.search("love", 10, None);
         assert_eq!(results.first().map(|r| r.item_id.as_str()), Some("exact"));
+    }
+
+    /// A vault whose previous index holds `rows` items, with
+    /// `previous_index_retained` set to `retained`.
+    fn vault_with_previous_index(
+        temp_dir: &TempDir,
+        rows: usize,
+        retained: &str,
+    ) -> std::path::PathBuf {
+        let db_path = temp_dir.path().join("search.db");
+        let vault = ranked_vault_at(&db_path);
+        let conn = vault.write_conn.lock().unwrap();
+        Fts5LevenshteinSearchVault::create_enriched_index(&conn, PREVIOUS_INDEX).unwrap();
+        let mut stmt = conn
+            .prepare(&format!(
+                "INSERT INTO {PREVIOUS_INDEX}
+                 (rowid,item_id,item_type,display_name,primary_name,artist_text,album_text,extra_text)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)"
+            ))
+            .unwrap();
+        for index in 0..rows {
+            let item = ranked_item(
+                &format!("old_{index}"),
+                &format!("Old Song {index}"),
+                SearchableContentType::Track,
+                "Old Artist",
+                5,
+            );
+            Fts5LevenshteinSearchVault::insert_searchable_item(&mut stmt, &item, index as i64 + 1)
+                .unwrap();
+        }
+        drop(stmt);
+        Fts5LevenshteinSearchVault::set_metadata(&conn, "previous_index_retained", retained)
+            .unwrap();
+        Fts5LevenshteinSearchVault::set_metadata(&conn, "previous_index_item_count", "3").unwrap();
+        db_path
+    }
+
+    fn ranked_vault_at(db_path: &Path) -> Fts5LevenshteinSearchVault {
+        Fts5LevenshteinSearchVault::new(
+            Arc::new(MockCatalogStore::new(vec![ranked_item(
+                "elton",
+                "Your Song",
+                SearchableContentType::Track,
+                "Elton John",
+                78,
+            )])),
+            db_path,
+            &crate::backup::DbRegistry::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn restart_after_a_healthy_one_removes_the_previous_index_in_the_background() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = vault_with_previous_index(&temp_dir, 50, "healthy_restart");
+
+        let vault =
+            Fts5LevenshteinSearchVault::new_lazy(&db_path, &crate::backup::DbRegistry::new())
+                .unwrap();
+        assert_eq!(vault.search("your song", 10, None)[0].item_id, "elton");
+
+        let conn = Connection::open(&db_path).unwrap();
+        for _ in 0..500 {
+            if !Fts5LevenshteinSearchVault::table_exists(&conn, PREVIOUS_INDEX).unwrap() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!Fts5LevenshteinSearchVault::table_exists(&conn, PREVIOUS_INDEX).unwrap());
+        assert!(!Fts5LevenshteinSearchVault::table_exists(
+            &conn,
+            &format!("{PREVIOUS_INDEX}_data")
+        )
+        .unwrap());
+        assert_eq!(
+            Fts5LevenshteinSearchVault::get_metadata(&conn, "previous_index_retained"),
+            None
+        );
+        assert_eq!(
+            Fts5LevenshteinSearchVault::get_metadata(&conn, "previous_index_item_count"),
+            None
+        );
+        assert_eq!(vault.search("your song", 10, None)[0].item_id, "elton");
+    }
+
+    #[test]
+    fn previous_index_purge_works_in_many_small_batches() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = vault_with_previous_index(&temp_dir, 2_000, PREVIOUS_PURGING);
+        let conn = Connection::open(&db_path).unwrap();
+        let removed = Fts5LevenshteinSearchVault::purge_previous_index(
+            &conn,
+            std::time::Duration::from_micros(1),
+        )
+        .unwrap();
+        assert!(removed);
+        assert!(!Fts5LevenshteinSearchVault::table_exists(&conn, PREVIOUS_INDEX).unwrap());
+        assert!(Fts5LevenshteinSearchVault::table_exists(&conn, ACTIVE_INDEX).unwrap());
+    }
+
+    #[test]
+    fn previous_index_purge_leaves_an_index_a_new_build_retained() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = vault_with_previous_index(&temp_dir, 10, "pending_restart");
+        let conn = Connection::open(&db_path).unwrap();
+        let removed = Fts5LevenshteinSearchVault::purge_previous_index(
+            &conn,
+            std::time::Duration::from_millis(200),
+        )
+        .unwrap();
+        assert!(!removed);
+        let rows: i64 = conn
+            .query_row(
+                &format!("SELECT count(*) FROM {PREVIOUS_INDEX}"),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 10);
     }
 
     #[test]
