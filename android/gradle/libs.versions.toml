@@ -40,8 +40,17 @@ work = "2.10.1"
 unifiedpushConnector = "3.3.5"
 tinkAndroid = "1.23.0"
 simpleAndroidAssistant = "6338ddebc84807c0743d5c73392a084e3ad1ab33"
+# A paravoid-android commit (12 characters) published to Fucina, here the build of it made
+# with Gradle 9 and build-tools 36.0.0 (-gradle9-bt36): the Groovy plugins must be compiled
+# by the same Gradle major as this build (Gradle 9 runs Groovy 4), and the runtime classes
+# must match the installed shell's (0.5.1939 compiled them with AGP 9, build-tools 36.0.0).
+# One version for the plugins and the libraries. Changing it changes the shell runtime, so
+# it needs a new shell (see PARAVOID.md).
+paravoid = "8e29d356e02b-gradle9-bt36"
 
 [libraries]
+paravoid-api = { group = "com.lelloman.paravoid", name = "paravoid-api", version.ref = "paravoid" }
+paravoid-runtime = { group = "com.lelloman.paravoid", name = "paravoid-runtime", version.ref = "paravoid" }
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "junitVersion" }
@@ -119,3 +128,5 @@ google-ksp = { id = "com.google.devtools.ksp", version.ref = "ksp" }
 hilt = { id = "com.google.dagger.hilt.android", version.ref = "hilt" }
 kotlin-kapt = { id = "kotlin-kapt" }
 kapt = { id = "org.jetbrains.kotlin.kapt", version.ref = "kapt" }
+paravoid = { id = "com.lelloman.paravoid", version.ref = "paravoid" }
+paravoid-hilt = { id = "com.lelloman.paravoid.hilt", version.ref = "paravoid" }

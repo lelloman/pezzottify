@@ -2,12 +2,14 @@
 """Logged-out fixed-shell acceptance; only an explicit disposable emulator.
 
 Adapted from Paravoid release-tests/pezzottify-device.py for the current controls UI.
-The pinned checkout supplies the reference distributor and lifecycle-record reader.
+Paravoid's source at the pinned revision supplies the reference distributor and
+lifecycle-record reader.
 
 Inputs are immutable output directories from the isolated Pezzottify integration.
 Never uses account credentials, bypasses admission, or installs a replacement shell.
 """
 import argparse
+import atexit
 import base64
 import hashlib
 import importlib.util
@@ -27,10 +29,33 @@ import zipfile
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 
+PARAVOID_REMOTE = 'https://github.com/lelloman/paravoid-android.git'
+
+
+def pinned_paravoid_version():
+    catalog = Path(__file__).resolve().parent / 'gradle/libs.versions.toml'
+    match = re.search(r'^paravoid = "([0-9a-f]{12})(?:-[a-z0-9-]+)?"$', catalog.read_text(), re.MULTILINE)
+    assert match, 'no paravoid version in ' + str(catalog)
+    return match.group(1)
+
+
+def fetch_paravoid_source():
+    """A temporary checkout of the Paravoid revision the build uses, removed at exit."""
+    revision = pinned_paravoid_version()
+    destination = Path(tempfile.mkdtemp(prefix='paravoid-source-'))
+    atexit.register(shutil.rmtree, destination, ignore_errors=True)
+    subprocess.run(['git', 'clone', '--quiet', '--filter=blob:none', '--no-checkout',
+                    PARAVOID_REMOTE, str(destination)], check=True)
+    subprocess.run(['git', '-C', str(destination), 'checkout', '--quiet', '--detach', revision], check=True)
+    return destination
+
+
 dependency_parser = argparse.ArgumentParser(add_help=False)
 dependency_parser.add_argument('--paravoid-checkout', type=Path,
-                               default=Path(__file__).resolve().parents[2] / 'paravoid-android')
-ROOT = dependency_parser.parse_known_args()[0].paravoid_checkout.resolve()
+                               help='Paravoid source at the pinned revision; fetched into a temporary '
+                                    'directory when omitted')
+dependency_checkout = dependency_parser.parse_known_args()[0].paravoid_checkout
+ROOT = dependency_checkout.resolve() if dependency_checkout else fetch_paravoid_source()
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / 'delivery/reference'))
 from server import Catalog, Handler, Server

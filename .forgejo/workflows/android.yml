@@ -8,13 +8,14 @@ name: Android
 #   CI_ANDROID_IMAGE   image with JDK 21, the Android SDK and NDK, Rust with the
 #                      Android targets, cargo-ndk, Node and Python
 #   CI_CA_CERT         PEM root the image needs to reach this forge, if any
+#
+# Secret: FUCINA_MAVEN_TOKEN, a package read token for the Fucina Maven registry
+# that serves Paravoid (see android/PARAVOID.md).
 on:
   pull_request:
     branches: [master]
     paths:
       - "android/**"
-      - "paravoid.rev"
-      - "scripts/checkout-paravoid.sh"
       - "simple-android-assistant.rev"
       - "scripts/checkout-simple-android-assistant.sh"
       - "scripts/fetch-robolectric-runtimes.sh"
@@ -24,8 +25,6 @@ on:
     branches: [master]
     paths:
       - "android/**"
-      - "paravoid.rev"
-      - "scripts/checkout-paravoid.sh"
       - "simple-android-assistant.rev"
       - "scripts/checkout-simple-android-assistant.sh"
       - "scripts/fetch-robolectric-runtimes.sh"
@@ -95,6 +94,8 @@ jobs:
     timeout-minutes: 75
     container:
       image: ${{ vars.CI_ANDROID_IMAGE }}
+    env:
+      FUCINA_MAVEN_TOKEN: ${{ secrets.FUCINA_MAVEN_TOKEN }}
     defaults:
       run:
         working-directory: android
@@ -108,6 +109,9 @@ jobs:
           [ -n "$CA_CERT" ] || exit 0
           printf '%s\n' "$CA_CERT" > /usr/local/share/ca-certificates/ci-root.crt
           update-ca-certificates
+          # Gradle fetches Paravoid from the forge's Maven registry.
+          keytool -importcert -noprompt -trustcacerts -alias ci-root \
+            -file /usr/local/share/ca-certificates/ci-root.crt -cacerts -storepass changeit
 
       - uses: https://data.forgejo.org/actions/checkout@v6
         with:
@@ -130,7 +134,7 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-v1-${{ runner.os }}-${{ hashFiles('android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle/libs.versions.toml', 'paravoid.rev') }}
+          key: gradle-v1-${{ runner.os }}-${{ hashFiles('android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle/libs.versions.toml') }}
           restore-keys: |
             gradle-v1-${{ runner.os }}-
 
@@ -150,7 +154,6 @@ jobs:
         working-directory: .
         run: |
           set -eu
-          bash scripts/checkout-paravoid.sh
           bash scripts/checkout-simple-android-assistant.sh
 
       - name: Fetch Robolectric runtimes
@@ -177,9 +180,8 @@ jobs:
             :app:assembleParavoidAndroidPhoneDebug :player-app:assembleDebug :player-app:assembleRelease
 
       - name: Lint downstream modules and app variants
-        # Runtime-library lint lacks the plugin-generated shell permissions and API
-        # floor, so paravoid-runtime is left out. Runs after compilation: lint can
-        # otherwise race KAPT-generated variant sources.
+        # Runs after compilation: lint can otherwise race KAPT-generated variant
+        # sources.
         run: |
           $GRADLE \
             :domain:lintDebug :ui:lintDebug :remoteapi:lintDebug :localdata:lintDebug \
@@ -195,7 +197,7 @@ jobs:
           set -eu
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends python3-cryptography >/dev/null
-          python3 ../../paravoid-android/packaging-tests/prepare-keys.py \
+          python3 prepare-paravoid-test-keys.py \
             --application-id com.lelloman.pezzottify.android.paravoid \
             --output "$RUNNER_TEMP/paravoid-keys"
 
