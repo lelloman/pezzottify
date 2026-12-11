@@ -8,8 +8,8 @@ plugins {
     alias(libs.plugins.hilt)
     alias(libs.plugins.kotlin.kapt)
     alias(libs.plugins.google.ksp)
-    id("com.lelloman.paravoid")
-    id("com.lelloman.paravoid.hilt")
+    alias(libs.plugins.paravoid)
+    alias(libs.plugins.paravoid.hilt)
 }
 
 // Load local.properties for OIDC, server and update settings
@@ -414,8 +414,8 @@ android.defaultConfig {
 android.sourceSets.getByName("test").resources.srcDir(rootProject.file("../docs/fixtures"))
 
 dependencies {
-    implementation(project(":paravoid-api"))
-    "paravoidAndroidImplementation"(project(":paravoid-runtime"))
+    implementation(libs.paravoid.api)
+    "paravoidAndroidImplementation"(libs.paravoid.runtime)
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.process)

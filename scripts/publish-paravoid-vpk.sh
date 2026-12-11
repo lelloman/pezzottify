@@ -24,7 +24,6 @@ local_env="$repo_root/scripts/local/paravoid-publish.env"
 [[ -f "$local_env" ]] && { set -a; source "$local_env"; set +a; }
 export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
 signing="$repo_root/android/.paravoid-signing"
-export PARAVOID_CHECKOUT="${PARAVOID_CHECKOUT:-$signing/source}"
 publisher="${PARAVOID_PUBLISHER:-}"
 trust="${PARAVOID_TRUST_POLICY:-$signing/trust.json}"
 key="${PARAVOID_SIGNING_KEY:-$signing/release.pk8}"
@@ -56,11 +55,10 @@ trap 'rm -rf "$baseline"' EXIT
 mkdir -p "$baseline/$variant"
 cp "$shell_dir/baseline-candidate/"* "$baseline/$variant/"
 
-bash "$repo_root/scripts/checkout-paravoid.sh" >&2
 (
     cd "$repo_root/android"
     ./gradlew ":app:assemble${variant^}" \
-        "-PparavoidCheckout=$PARAVOID_CHECKOUT" -PparavoidComplete=true -PparavoidProduction=true \
+        -PparavoidComplete=true -PparavoidProduction=true \
         "-PparavoidTrustPolicy=$trust" "-PparavoidReleaseKey=$key" \
         "-PparavoidPayloadVersion=$payload_version" "-PparavoidShellVersionCode=$shell_version" \
         "-PparavoidBaseline=$baseline" --max-workers=4 >&2

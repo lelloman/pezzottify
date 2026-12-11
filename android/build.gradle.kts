@@ -9,4 +9,6 @@ plugins {
     alias(libs.plugins.google.ksp) apply false
     alias(libs.plugins.hilt) apply false
     alias(libs.plugins.kapt) apply false
+    alias(libs.plugins.paravoid) apply false
+    alias(libs.plugins.paravoid.hilt) apply false
 }

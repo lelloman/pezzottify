@@ -4,8 +4,6 @@ on:
   pull_request:
     paths:
       - 'android/**'
-      - 'paravoid.rev'
-      - 'scripts/checkout-paravoid.sh'
       - 'simple-android-assistant.rev'
       - 'scripts/checkout-simple-android-assistant.sh'
       - '.github/workflows/android.yml'
@@ -23,10 +21,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-
-      - name: Check out the pinned Paravoid dependency
-        run: bash scripts/checkout-paravoid.sh
-        working-directory: .
 
       - name: Check out the pinned assistant dependency
         run: bash scripts/checkout-simple-android-assistant.sh
@@ -69,7 +63,6 @@ jobs:
             :app:assembleParavoidAndroidPhoneDebug :player-app:assembleDebug :player-app:assembleRelease
 
       - name: Lint downstream modules and app variants
-        # Runtime-library lint lacks the plugin-generated shell permissions and API floor.
         # Run after compilation: lint can otherwise race KAPT-generated variant sources.
         run: |
           ./gradlew --no-parallel --max-workers=2 \
@@ -85,7 +78,7 @@ jobs:
       - name: Prepare disposable complete-payload signing keys
         run: |
           python3 -m pip install cryptography
-          python3 ../../paravoid-android/packaging-tests/prepare-keys.py \
+          python3 prepare-paravoid-test-keys.py \
             --application-id com.lelloman.pezzottify.android.paravoid \
             --output "$RUNNER_TEMP/paravoid-keys"
 

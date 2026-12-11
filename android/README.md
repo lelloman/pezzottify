@@ -508,8 +508,9 @@ is imported by the version 2 database migration.
 ## Paravoid packaging
 
 The streaming app also builds a separate Paravoid phone APK, with its own
-`.paravoid` identity. Provision the source pinned in `../paravoid.rev` with
-`bash scripts/checkout-paravoid.sh` from the repository root. See
+`.paravoid` identity. Paravoid comes from the private Fucina Maven registry at the
+`paravoid` version in `gradle/libs.versions.toml`, so the build needs a Fucina read
+token (`FUCINA_MAVEN_TOKEN`). See
 [PARAVOID.md](PARAVOID.md) for build variants, OAuth callback registration,
 packaging checks and the experimental packaging scope. Normal phone/TV
 variants use the `normal` packaging flavor; the standalone player is unchanged.

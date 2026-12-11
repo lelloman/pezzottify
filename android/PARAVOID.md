@@ -1,16 +1,19 @@
 # Paravoid Android integration
 
-The Android app uses the Paravoid source revision pinned in `../paravoid.rev`,
-not a published release. The current pin is `ea1f72a` (holding restarts and
-store shell installs while the app reports busy, keeping killed trial starts from
-quarantining a payload, keeping an embedded payload below the replay floor from
-stranding a shell in recovery, recovering exhausted
-contention retries on fresh trusted local hints with rate limiting, retrying transient update
-contention, recovering saved unavailable errors and resetting stale contention
-state when the installed update scope changes, automatic update checks
-scheduled at their persisted deadline, embedded-bootstrap update gating,
-policy schedules reaching existing installs, and dependency
-consumer rules for payload R8); no public Paravoid version has been released yet.
+The Android app uses a Paravoid commit build, not a public release (none has been
+released yet): the `paravoid` version in `gradle/libs.versions.toml` is a
+12-character paravoid-android commit, published as
+`com.lelloman.paravoid:<module>:<commit>` to the private Fucina Maven registry
+(`https://fucina.homelab/api/packages/lelloman/maven`). This app uses the
+`<commit>-gradle9-bt36` build of it. Paravoid's Gradle plugins are Groovy and must
+be compiled by the same Gradle major as the app, and Gradle 9 uses Groovy 4 (a
+Gradle 8 build of the plugins fails at payload packaging here). The shell runtime
+classes must also match the installed shell byte for byte: shell 0.5.1939 was built
+from Paravoid source with AGP 9, build-tools 36.0.0 and Gradle 9, and its AIDL
+classes differ from a build-tools 35 build. A new shell can move to whichever
+published build it is built with. The same version pins the
+core and Hilt Gradle plugins and the API and runtime libraries. Changing it changes
+the shell runtime and contract, so it needs a new shell before any payload.
 It adds the `paravoidPackaging` dimension: `normal` and `paravoidAndroid`.
 Paravoid phone/debug and phone/paravoidTestRelease are enabled by default; the
 production opt-in enables phone/paravoidRelease. Normal
@@ -19,13 +22,13 @@ supported yet.
 
 ## Build
 
-From the repository root, provision the pinned source with
-`bash scripts/checkout-paravoid.sh`. Existing checkouts must be clean and match
-the pin; the script leaves other revisions unchanged. For an isolated checkout,
-set `PARAVOID_CHECKOUT=/path/to/checkout` when running the script and pass the
-same path as `-PparavoidCheckout=/path/to/checkout` to Gradle. All six API,
-contract and runtime projects come from that checkout, along with the core and
-Hilt Gradle plugins.
+Gradle resolves Paravoid from Fucina, which needs LAN or VPN access, Fucina's CA
+in the JDK trust store and a package read token. The token comes from
+`FUCINA_MAVEN_TOKEN`, else the file named by `FUCINA_MAVEN_TOKEN_FILE`, else
+`~/.config/fucina/lellodesign-maven-consume.token`. No Paravoid checkout is needed.
+To try unpublished Paravoid changes, publish a pushed revision to Fucina (see
+paravoid-android's `release-tests/FUCINA.md`) or use Gradle's `--include-build`
+for a one-off local build; do not commit a path to a Paravoid checkout.
 
 Use the exact assistant revision in `../simple-android-assistant.rev`; an older
 local checkout can fail both normal and shell compilation. No credentials or release
@@ -34,7 +37,6 @@ signing files are included in this branch.
 ```sh
 ANDROID_HOME=/path/to/sdk ./gradlew \
   :app:assembleNormalPhoneDebug :app:assembleParavoidAndroidPhoneDebug \
-  -PparavoidCheckout=/path/to/paravoid-android \
   -PassistantCheckout=/path/to/pinned/simple-android-assistant \
   -PassistantAbis=x86_64
 ```
@@ -51,7 +53,6 @@ production-signed release. Normal builds do not expose this test build type.
 ```sh
 ANDROID_HOME=/path/to/sdk ./gradlew \
   :app:assembleParavoidAndroidPhoneParavoidTestRelease \
-  -PparavoidCheckout=/path/to/paravoid-android \
   -PassistantCheckout=/path/to/pinned/simple-android-assistant \
   -PassistantAbis=arm64-v8a \
   -PconnectionPropertiesFile=/path/to/original/android/local.properties
@@ -143,15 +144,15 @@ The former `codex/paravoid-v1-packaging` and `codex/paravoid-release-realapp`
 experiments are integrated into `dev`. Complete packaging is opt-in; ordinary
 normal and embedded DEX builds retain their existing commands.
 
-Generate disposable test keys using the pinned Paravoid checkout (requires Python
-`cryptography`), then build from this directory:
+Generate disposable test keys with `prepare-paravoid-test-keys.py` (a copy of
+Paravoid's `packaging-tests/prepare-keys.py`; requires Python `cryptography`),
+then build from this directory:
 
 ```sh
-python3 /path/to/paravoid-android/packaging-tests/prepare-keys.py \
+python3 prepare-paravoid-test-keys.py \
   --application-id com.lelloman.pezzottify.android.paravoid \
   --output /tmp/pezzottify-paravoid-test-keys
 ./gradlew :app:assembleParavoidAndroidPhoneDebug \
-  -PparavoidCheckout=/path/to/paravoid-android \
   -PparavoidComplete=true \
   -PparavoidTrustPolicy=/tmp/pezzottify-paravoid-test-keys/trust.json \
   -PparavoidReleaseKey=/tmp/pezzottify-paravoid-test-keys/release.der
@@ -183,7 +184,6 @@ Never regenerate this identity for an update or substitute disposable fixture ke
 
 ```sh
 ./gradlew :app:assembleParavoidAndroidPhoneParavoidRelease \
-  -PparavoidCheckout=/path/to/pinned/paravoid-android \
   -PparavoidComplete=true -PparavoidProduction=true \
   -PparavoidTrustPolicy=.paravoid-signing/trust.json \
   -PparavoidReleaseKey=.paravoid-signing/release.pk8 \
@@ -248,8 +248,7 @@ then uploads, waits for validation and publishes the VPK.
 `bash ../scripts/publish-paravoid-apk.sh --dry-run --json` builds and validates
 this exact production identity. With an authorized `--yes --json`, it uploads
 the shell draft for the existing Pezzottify entry. It never publishes the
-disposable `.paravoid` test identity. Set `PARAVOID_CHECKOUT` to reuse a clean
-pinned checkout; otherwise it provisions one in the ignored signing directory.
+disposable `.paravoid` test identity.
 
 ## Disposable update-delivery acceptance
 
@@ -263,19 +262,20 @@ and forward-repair paths can be tested. This property is rejected outside accept
 mode. Normal builds have acceptance disabled, and release-derived builds disable
 the marker and fault regardless of build properties.
 
-The pinned Paravoid checkout's `release-tests/pezzottify-build.sh` builds immutable
-A1/B2/broken4/repair5 artifacts from this app. Use this repository's
+Paravoid's `release-tests/pezzottify-build.sh` (in the paravoid-android repository)
+builds immutable A1/B2/broken4/repair5 artifacts from this app. Use this repository's
 `accept-paravoid-delivery.py` for the current controls UI; the older upstream
 `pezzottify-device.py` still expects the previous labels and download behavior.
 The driver retains the upstream assertions for signed delivery, activation,
 incompatible-release refusal, quarantine, repair, app preferences and Room integrity.
-It loads the reference distributor and lifecycle-record reader from the pinned
-checkout. See that checkout's `release-tests/PEZZOTTIFY.md` for the build script's
+It loads the reference distributor and lifecycle-record reader from Paravoid's
+source at the pinned version: by default it clones that revision from GitHub into a
+temporary directory, or `--paravoid-checkout` names an existing checkout of it. See
+paravoid-android's `release-tests/PEZZOTTIFY.md` for the build script's
 environment variables. After building the four immutable artifact directories:
 
 ```sh
 python3 accept-paravoid-delivery.py \
-  --paravoid-checkout /path/to/paravoid-android \
   --serial emulator-5588 --avd YourDisposableAvd \
   --a /path/to/cases/A --b /path/to/cases/B \
   --broken /path/to/cases/broken --repair /path/to/cases/repair \
