@@ -89,8 +89,20 @@ Listening/impression discovery and the normal 90-day stale interval are unchange
 The former special immediate requeue of Wikidata-only artists for LLM completion
 is removed.
 
-Each cycle allows **12 normal attempts, then 3 agent interventions** with the
+Each cycle allows **4 normal attempts, then 1 agent intervention** with the
 configured backoff. Another failure ends in terminal `failed_enrichment`.
+The limits come from production history up to 2026-12-19: 425 of 426 source-only
+successes came within 4 attempts, and 50 of 66 agent successes on the first.
+
+A source that does not know the identifier (`absent`) is rechecked after 1, 2 and
+4 weeks. Absences and failed lookups together end the cycle at 4 answers, without
+an agent intervention: of 492 successes, one followed an absence.
+
+A busy source (HTTP 503 or 429) is asked again up to 4 times, waiting 1, 2, 4 and
+8 seconds or its `Retry-After` up to 10 seconds. If it is still busy, the item is
+postponed as `unavailable` at no cost to the budget. MusicBrainz sheds load
+site-wide this way for a large share of requests, whatever our request rate.
+A run that completes nothing logs its counts as a warning.
 Missing catalog items terminate immediately. Automatic discovery never reopens
 terminal failures or resets pending backoff, counters, or the last error.
 
@@ -119,7 +131,7 @@ an untried source action each round (ISRC, title/artist, discovered recordings a
 works, then further work searches). The model can propose additional actions.
 Canonicalized duplicate requests are skipped without consuming source calls.
 Malformed or truncated responses are recorded and fed into the next round instead
-of discarding progress. The outer 12+3 retry policy still applies.
+of discarding progress. The outer 4+1 retry policy still applies.
 
 Each round receives a fresh prompt built from accumulated source observations,
 fetched evidence, rejected candidates, earlier round failures, untried actions,
@@ -150,9 +162,13 @@ verify gateway availability and service permissions before configuring `code:*`.
 
 `enrichment_attempts_v1` retains phase, cycle, ordinal, timing, outcome, errors and
 agent diagnostics. Upgrade preserves old lifetime counters in a legacy history
-entry and routes outstanding rows with 12+ claims into intervention. Legacy
-`failed` rows become terminal. Old counts cannot reconstruct historical
-consecutive failures.
+entry. Legacy `failed` rows become terminal. Old counts cannot reconstruct
+historical consecutive failures.
+
+The budget used to be 12+3. The first start with the shorter one refunds attempts
+lost to MusicBrainz 503 answers, then makes queued items terminal if they already
+had 4 answers or an agent intervention. `enrichment_short_budget_v1` marks this as
+done. Bulk catch-up belongs to the offline import in `scripts/work-enrichment`.
 
 An administrator can explicitly reopen up to 50 completed/terminal items through
 the existing manual metadata job. This queues a new cycle; the next normal run
@@ -162,7 +178,7 @@ processes it. Active cycles are not reset, and previous history is retained:
 {"retry_entities":[{"entity_type":"track","entity_id":"TRACK_ID"}]}
 ```
 
-Unresolved/ambiguous identity, HTTP errors, rate limits and Wikidata API errors
+Unresolved/ambiguous identity, other HTTP errors and Wikidata API errors
 all consume this bounded budget. They never trigger unsourced generation.
 If an individual extraction fails, verified facts are saved before the item is
 retried; already populated fields do not need another model call.

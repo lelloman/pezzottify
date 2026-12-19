@@ -102,7 +102,7 @@ impl MetadataEnrichmentJob {
                     client
                         .artist(id, mbid.as_deref(), saved_id("wikidata"))
                         .await
-                        .map_err(retry)?,
+                        .map_err(ItemError::from_source)?,
                 )
             }
             "album" | "track" => {
@@ -133,7 +133,7 @@ impl MetadataEnrichmentJob {
                 let knowledge = match client
                     .music_entity(&item.entity_type, &context, saved_id("musicbrainz"))
                     .await
-                    .map_err(retry)?
+                    .map_err(ItemError::from_source)?
                 {
                     Some(entity) => {
                         super::super::source_knowledge::music_facts(&item.entity_type, &entity)

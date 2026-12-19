@@ -96,7 +96,7 @@ impl MetadataEnrichmentJob {
         let recording = match reference
             .music_entity_lookup("track", &serde_json::to_value(track).map_err(retry)?, None)
             .await
-            .map_err(retry)?
+            .map_err(ItemError::from_source)?
         {
             EntityLookup::Found(recording) => recording,
             EntityLookup::Absent(reason) => {
@@ -250,7 +250,7 @@ impl MetadataEnrichmentJob {
         if let Some(recording) = reference
             .music_entity("track", &resolved, None)
             .await
-            .map_err(retry)?
+            .map_err(ItemError::from_source)?
         {
             // A resolved recording with missing/composite work links must not fall
             // through to a less reliable title-based guess.

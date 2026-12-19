@@ -31,8 +31,27 @@ impl Knowledge {
     }
 }
 
+/// The source is overloaded. This says nothing about the requested entity.
+#[derive(Debug)]
+pub(super) struct SourceBusy(reqwest::StatusCode);
+
+impl std::fmt::Display for SourceBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "reference source is busy ({})", self.0)
+    }
+}
+
+impl std::error::Error for SourceBusy {}
+
+/// MusicBrainz sheds load at random, often half of all requests, and usually
+/// answers when asked again shortly after.
+const BUSY_RETRIES: u32 = 4;
+const MAX_BUSY_WAIT: Duration = Duration::from_secs(10);
+
 pub(super) struct ReferenceClient {
     client: reqwest::Client,
+    /// First wait after a busy answer; doubles with every retry.
+    busy_wait: Duration,
     mb: String,
     wd: String,
     sparql: String,
@@ -85,13 +104,14 @@ impl ReferenceClient {
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(25))
                 .build()?,
+            busy_wait: Duration::from_secs(1),
             mb: "https://musicbrainz.org/ws/2".into(),
             wd: "https://www.wikidata.org/w/api.php".into(),
             sparql: "https://query.wikidata.org/sparql".into(),
         })
     }
 
-    async fn get(&self, url: &str, query: &[(&str, &str)]) -> Result<Value> {
+    async fn send(&self, url: &str, query: &[(&str, &str)]) -> Result<reqwest::Response> {
         // Shared across jobs and clients: respect MusicBrainz's one-request/sec limit.
         if url.starts_with(&self.mb) {
             static NEXT: OnceLock<tokio::sync::Mutex<Option<tokio::time::Instant>>> =
@@ -105,13 +125,32 @@ impl ReferenceClient {
             }
             *next = Some(tokio::time::Instant::now() + Duration::from_millis(1100));
         }
-        let mut response = self
-            .client
-            .get(url)
-            .query(query)
-            .send()
-            .await?
-            .error_for_status()?;
+        Ok(self.client.get(url).query(query).send().await?)
+    }
+
+    async fn get(&self, url: &str, query: &[(&str, &str)]) -> Result<Value> {
+        use reqwest::StatusCode;
+        let mut retries = 0;
+        let mut response = loop {
+            let response = self.send(url, query).await?;
+            let status = response.status();
+            if !matches!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS
+            ) {
+                break response.error_for_status()?;
+            }
+            let requested = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()?.parse().ok())
+                .map_or(Duration::ZERO, Duration::from_secs);
+            if retries == BUSY_RETRIES || requested > MAX_BUSY_WAIT {
+                return Err(SourceBusy(status).into());
+            }
+            tokio::time::sleep(requested.max(self.busy_wait * 2u32.pow(retries))).await;
+            retries += 1;
+        };
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             ensure!(
@@ -819,6 +858,51 @@ mod tests {
             .music_entity("album", &context, Some(WRONG))
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn source_knowledge_retries_a_busy_source_and_reports_it_as_busy() {
+        use simple_server::web::{
+            extract::State, http::StatusCode, response::IntoResponse, routing::get, Json, Router,
+        };
+        use std::sync::{
+            atomic::{AtomicU32, Ordering},
+            Arc,
+        };
+        for (busy, recovers) in [(BUSY_RETRIES, true), (u32::MAX, false)] {
+            let requests = Arc::new(AtomicU32::new(0));
+            let app = Router::new()
+                .route(
+                    "/recording",
+                    get(move |State(n): State<Arc<AtomicU32>>| async move {
+                        if n.fetch_add(1, Ordering::SeqCst) < busy {
+                            StatusCode::SERVICE_UNAVAILABLE.into_response()
+                        } else {
+                            Json(json!({"recordings":[]})).into_response()
+                        }
+                    }),
+                )
+                .with_state(requests.clone());
+            let server = simple_server::testing::TestServer::tcp(app).await.unwrap();
+            let mut client = ReferenceClient::new().unwrap();
+            // Not the MusicBrainz base, so the one-second pacing does not apply.
+            client.busy_wait = Duration::ZERO;
+            let result = client
+                .get(
+                    &format!("http://{}/recording", server.address().unwrap()),
+                    &[],
+                )
+                .await;
+            assert_eq!(result.is_ok(), recovers);
+            assert_eq!(requests.load(Ordering::SeqCst), BUSY_RETRIES + 1);
+            if let Err(error) = result {
+                use super::super::metadata_enrichment::ItemError;
+                assert!(matches!(
+                    ItemError::from_source(error.context("lookup")),
+                    ItemError::Unavailable(_)
+                ));
+            }
+        }
     }
 
     #[tokio::test]
