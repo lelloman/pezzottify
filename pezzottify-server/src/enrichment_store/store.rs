@@ -6,6 +6,7 @@ use super::models::{
     EntityEnrichmentStatusV1, EntityEvidenceV1, EntityExternalIdV1, EntityRelationV1,
     EntitySourceV1, EntityTagV1, TrackEnrichmentV1,
 };
+use super::retries::{MAX_AGENT_ATTEMPTS, MAX_NORMAL_ATTEMPTS};
 use super::schema::{create_enrichment_v1_schema, ENRICHMENT_VERSIONED_SCHEMAS};
 use super::trait_def::EnrichmentStore;
 use crate::sqlite_persistence::{
@@ -137,11 +138,11 @@ impl SqliteEnrichmentStore {
         let now = now_unix();
         let mut conn = self.write_conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut sql = String::from(
+        let mut sql = format!(
             "SELECT id, entity_type, entity_id, status, priority, reason, stage, attempts,
                     created_at, updated_at, next_attempt_at, started_at, completed_at, last_error, normal_attempts, agent_attempts, cycle
              FROM enrichment_queue_v1
-             WHERE status = 'queued' AND (normal_attempts < 12 OR agent_attempts < 3) AND (next_attempt_at IS NULL OR next_attempt_at <= ?)",
+             WHERE status = 'queued' AND (normal_attempts < {MAX_NORMAL_ATTEMPTS} OR agent_attempts < {MAX_AGENT_ATTEMPTS}) AND (next_attempt_at IS NULL OR next_attempt_at <= ?)",
         );
         let valid_types = entity_types
             .iter()
@@ -962,6 +963,15 @@ impl EnrichmentStore for SqliteEnrichmentStore {
         retry_after_secs: Option<i64>,
     ) -> Result<()> {
         self.finish_attempt(id, Some(error), retry_after_secs)
+    }
+
+    fn postpone_enrichment_queue_item(
+        &self,
+        id: i64,
+        error: &str,
+        retry_after_secs: i64,
+    ) -> Result<()> {
+        self.postpone(id, error, retry_after_secs)
     }
 
     fn defer_absent_enrichment_queue_item(&self, id: i64, error: &str) -> Result<()> {

@@ -44,6 +44,8 @@ impl MetadataEnrichmentJob {
             Err(ItemError::Permanent(error)) => return Err(ItemError::Permanent(error)),
             // The source does not know the entity; research cannot verify it.
             Err(ItemError::Absent(error)) => return Err(ItemError::Absent(error)),
+            // Wait for a source answer before spending the agent attempt.
+            Err(ItemError::Unavailable(error)) => return Err(ItemError::Unavailable(error)),
             Err(ItemError::Retryable(error)) => error,
         };
         let error = error.chars().take(3000).collect::<String>();
@@ -241,7 +243,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn intervention_receives_history_and_stops_after_three_failed_attempts() {
+    async fn intervention_receives_history_and_stops_after_one_failed_attempt() {
         use crate::enrichment_store::SqliteEnrichmentStore;
         let temp = tempfile::tempdir().unwrap();
         let ctx = crate::background_jobs::jobs::work_resolution::tests::catalog_context(&temp);
@@ -255,37 +257,34 @@ mod tests {
         store
             .enqueue_enrichment_if_missing_or_stale("track", "a", "test", 1, 0)
             .unwrap();
-        for _ in 0..12 {
+        for _ in 0..4 {
             let claim = store.claim_enrichment_queue_batch(1).unwrap().remove(0);
             store.begin_enrichment_attempt(claim.id).unwrap();
             store
                 .fail_enrichment_queue_item(claim.id, "identity unresolved", Some(0))
                 .unwrap();
         }
-        for n in 1..=3 {
-            let claim = store.claim_enrichment_queue_batch(1).unwrap().remove(0);
-            let item = store.begin_enrichment_attempt(claim.id).unwrap();
-            assert_eq!(item.agent_attempts, n);
-            let Err(ItemError::Retryable(error)) =
-                job.intervene(&ctx, &store, Some(&model), &item).await
-            else {
-                panic!("expected agent abstention")
-            };
-            store
-                .fail_enrichment_queue_item(item.id, &error, Some(0))
-                .unwrap();
-        }
+        let claim = store.claim_enrichment_queue_batch(1).unwrap().remove(0);
+        let item = store.begin_enrichment_attempt(claim.id).unwrap();
+        assert_eq!(item.agent_attempts, 1);
+        let Err(ItemError::Retryable(error)) =
+            job.intervene(&ctx, &store, Some(&model), &item).await
+        else {
+            panic!("expected agent abstention")
+        };
+        store
+            .fail_enrichment_queue_item(item.id, &error, Some(0))
+            .unwrap();
         let requests = model.0.lock().unwrap();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 1);
         assert!(requests[0][1].content.contains("identity unresolved"));
-        assert!(requests[1][1].content.contains("No identifier evidence"));
         assert!(store.claim_enrichment_queue_batch(1).unwrap().is_empty());
         let done = store
             .get_enrichment_queue_item("track", "a")
             .unwrap()
             .unwrap();
         assert_eq!(done.status, "failed_enrichment");
-        assert_eq!(store.enrichment_attempt_history(done.id).unwrap().len(), 15);
+        assert_eq!(store.enrichment_attempt_history(done.id).unwrap().len(), 5);
     }
 
     #[test]

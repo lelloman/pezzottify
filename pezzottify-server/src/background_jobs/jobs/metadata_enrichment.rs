@@ -700,6 +700,7 @@ impl MetadataEnrichmentJob {
         let mut retryable_failures = 0usize;
         let mut permanent_failures = 0usize;
         let mut absent = 0usize;
+        let mut unavailable = 0usize;
         let mut terminal_failures = 0usize;
         for (index, item) in batch.iter().enumerate() {
             if std::time::Instant::now() >= deadline {
@@ -760,6 +761,20 @@ impl MetadataEnrichmentJob {
                         .map_err(|e| JobError::ExecutionFailed(e.to_string()))?;
                     absent += 1;
                 }
+                Err(ItemError::Unavailable(message)) => {
+                    info!(
+                        "Metadata enrichment postponed for {} {}: {}",
+                        item.entity_type, item.entity_id, message
+                    );
+                    store
+                        .postpone_enrichment_queue_item(
+                            item.id,
+                            &message,
+                            self.settings.retry_after_secs as i64,
+                        )
+                        .map_err(|e| JobError::ExecutionFailed(e.to_string()))?;
+                    unavailable += 1;
+                }
                 Err(ItemError::Permanent(message)) => {
                     warn!(
                         "Metadata enrichment permanently failed for {} {}: {}",
@@ -782,10 +797,16 @@ impl MetadataEnrichmentJob {
             }
         }
 
-        info!(
-            "Metadata enrichment completed {} items successfully ({} retryable errors, {} permanent errors)",
-            processed, retryable_failures, permanent_failures
+        let summary = format!(
+            "Metadata enrichment completed {processed} items successfully ({retryable_failures} retryable errors, \
+             {permanent_failures} permanent errors, {absent} absent from source, {unavailable} postponed by a busy source, \
+             {deferred} deferred)"
         );
+        if processed == 0 {
+            warn!("{summary}");
+        } else {
+            info!("{summary}");
+        }
         audit.log_completed(Some(serde_json::json!({
             "processed": processed,
             "attempted": processed + retryable_failures + permanent_failures,
@@ -796,6 +817,7 @@ impl MetadataEnrichmentJob {
             "permanent_failures": permanent_failures,
             "deferred": deferred,
             "absent_from_source": absent,
+            "source_unavailable": unavailable,
             "seeded": seeded,
             "batch_size": batch_size,
             "entity_types": selected_entity_types.clone(),
@@ -816,9 +838,21 @@ pub(super) enum ItemError {
     /// The reference source has no record of the entity; neither retrying
     /// soon nor agent research can verify it.
     Absent(String),
+    /// The reference source is overloaded. The entity was not looked up, so
+    /// this must not count against it.
+    Unavailable(String),
 }
 
 impl ItemError {
+    pub(super) fn from_source(error: anyhow::Error) -> Self {
+        let message = format!("{error:#}");
+        if error.is::<super::source_knowledge::SourceBusy>() {
+            Self::Unavailable(message)
+        } else {
+            Self::Retryable(message)
+        }
+    }
+
     fn retryable(message: String) -> Self {
         Self::Retryable(message)
     }

@@ -46,7 +46,7 @@ Resolution is source-first:
    directly, without an LLM. Missing creators, partial/medley relationships and
    multiple Works remain unresolved.
 3. Normal attempts that cannot establish a single explicit relationship retry
-   within the shared 12-attempt budget. Afterward the bounded intervention agent
+   within the shared 4-attempt budget. Afterward the bounded intervention agent
    can search MusicBrainz recordings and works, fetch credits and relationships,
    and search Wikidata candidates in a bounded tool loop. A title-based model choice is
    retained in research evidence only, never as a verified Work attachment.
@@ -58,7 +58,7 @@ Resolution is source-first:
    merely because title/creator text matches.
 
 Uncertain tracks keep an unresolved result and consume the bounded retry budget;
-after three failed interventions the queue becomes `failed_enrichment`.
+after one failed intervention the queue becomes `failed_enrichment`.
 Already completed unresolved evaluations from older versions are not bulk
 requeued by this upgrade. An explicit manual retry can reopen them.
 

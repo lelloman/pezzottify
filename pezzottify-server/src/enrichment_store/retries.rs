@@ -4,6 +4,12 @@ use anyhow::{ensure, Result};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
+/// Nearly every link ever found was found within this many source lookups, and
+/// most agent successes came from the first attempt. See
+/// docs/metadata-enrichment-v1.md.
+pub(super) const MAX_NORMAL_ATTEMPTS: i64 = 4;
+pub(super) const MAX_AGENT_ATTEMPTS: i64 = 1;
+
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch("SAVEPOINT enrichment_retry_schema")?;
     let result = (|| -> Result<()> {
@@ -76,7 +82,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
                 reason='Unverified legacy Work link quarantined; original evidence retained'
                 WHERE work_id IS NOT NULL AND source_status='wikidata_supported_v1';"
         )?;
-        Ok(())
+        adopt_short_budget(conn)
     })();
     if let Err(error) = result {
         conn.execute_batch("ROLLBACK TO enrichment_retry_schema; RELEASE enrichment_retry_schema")?;
@@ -86,11 +92,46 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Once, when the budget shrank from 12+3 to 4+1: give back attempts lost to an
+/// overloaded MusicBrainz, then retire items that already had their share of real
+/// answers. Without this the whole backlog would move to the slow agent stage.
+/// Retired items keep their history and can still be retried manually.
+fn adopt_short_budget(conn: &Connection) -> Result<()> {
+    let done: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='enrichment_short_budget_v1')",
+        [],
+        |r| r.get(0),
+    )?;
+    if done {
+        return Ok(());
+    }
+    conn.execute_batch(&format!(
+        "CREATE TABLE enrichment_short_budget_v1 (applied_at INTEGER NOT NULL);
+        INSERT INTO enrichment_short_budget_v1 VALUES(CAST(strftime('%s','now') AS INTEGER));
+        UPDATE enrichment_queue_v1 SET normal_attempts=MAX(0,normal_attempts-(
+            SELECT COUNT(*) FROM enrichment_attempts_v1 a
+            WHERE a.queue_id=enrichment_queue_v1.id AND a.cycle=enrichment_queue_v1.cycle
+                AND a.phase='normal' AND a.outcome='failed'
+                AND a.error LIKE '%(503 %' AND a.error LIKE '%musicbrainz.org%'))
+            WHERE status='queued';
+        UPDATE enrichment_queue_v1 SET status='failed_enrichment',stage='failed_enrichment',
+            next_attempt_at=NULL,completed_at=CAST(strftime('%s','now') AS INTEGER),
+            updated_at=CAST(strftime('%s','now') AS INTEGER)
+            WHERE status='queued' AND (agent_attempts>={MAX_AGENT_ATTEMPTS}
+                OR normal_attempts+(
+                    SELECT COUNT(*) FROM enrichment_attempts_v1 a
+                    WHERE a.queue_id=enrichment_queue_v1.id AND a.cycle=enrichment_queue_v1.cycle
+                        AND a.outcome='absent')>={MAX_NORMAL_ATTEMPTS});
+        UPDATE enrichment_queue_v1 SET stage='normal' WHERE status='queued' AND stage='agent';"
+    ))?;
+    Ok(())
+}
+
 const WEEK_SECS: i64 = 7 * 24 * 60 * 60;
 
-/// 1, 2, 4, 8, 16, then 32 weeks for every later absence.
+/// 1, 2, then 4 weeks.
 fn absent_backoff_secs(absences: i64) -> i64 {
-    WEEK_SECS << (absences - 1).clamp(0, 5)
+    WEEK_SECS << (absences - 1).clamp(0, 2)
 }
 
 impl SqliteEnrichmentStore {
@@ -99,11 +140,11 @@ impl SqliteEnrichmentStore {
         let mut conn = self.write_conn.lock().unwrap();
         let tx = conn.transaction()?;
         let (kind, entity, phase, cycle, number): (String, String, String, i64, i64) = tx.query_row(
-            "SELECT entity_type,entity_id,CASE WHEN normal_attempts<12 THEN 'normal' ELSE 'agent' END,
-                cycle,CASE WHEN normal_attempts<12 THEN normal_attempts+1 ELSE agent_attempts+1 END
+            &format!("SELECT entity_type,entity_id,CASE WHEN normal_attempts<{MAX_NORMAL_ATTEMPTS} THEN 'normal' ELSE 'agent' END,
+                cycle,CASE WHEN normal_attempts<{MAX_NORMAL_ATTEMPTS} THEN normal_attempts+1 ELSE agent_attempts+1 END
              FROM enrichment_queue_v1 WHERE id=?1 AND status='running'
-                AND (normal_attempts<12 OR agent_attempts<3)
-                AND NOT EXISTS(SELECT 1 FROM enrichment_attempts_v1 WHERE queue_id=?1 AND outcome='running')",
+                AND (normal_attempts<{MAX_NORMAL_ATTEMPTS} OR agent_attempts<{MAX_AGENT_ATTEMPTS})
+                AND NOT EXISTS(SELECT 1 FROM enrichment_attempts_v1 WHERE queue_id=?1 AND outcome='running')"),
             [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
         tx.execute(
             "UPDATE enrichment_queue_v1 SET attempts=attempts+1,stage=?2,
@@ -123,19 +164,53 @@ impl SqliteEnrichmentStore {
             .ok_or_else(|| anyhow::anyhow!("queue item disappeared"))
     }
 
-    /// Record that the reference source does not know this entity. This is a
-    /// stable answer, so it neither consumes the attempt budget nor escalates
-    /// to the agent stage; rechecks back off from one week up to 32 weeks.
+    /// Close the active attempt and give it back to the budget.
+    fn refund_attempt(
+        conn: &Connection,
+        id: i64,
+        outcome: &str,
+        error: &str,
+        now: i64,
+    ) -> Result<()> {
+        let changed = conn.execute(
+            "UPDATE enrichment_attempts_v1 SET outcome=?2,error=?3,finished_at=?4
+             WHERE queue_id=?1 AND outcome='running'",
+            params![id, outcome, error, now],
+        )?;
+        ensure!(changed == 1, "no active enrichment attempt");
+        conn.execute(
+            "UPDATE enrichment_queue_v1 SET
+                normal_attempts=normal_attempts-CASE WHEN stage='normal' THEN 1 ELSE 0 END,
+                agent_attempts=agent_attempts-CASE WHEN stage='agent' THEN 1 ELSE 0 END
+             WHERE id=?1 AND status='running'",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    /// The source was too busy to answer, so nothing was learned.
+    pub(super) fn postpone(&self, id: i64, error: &str, retry: i64) -> Result<()> {
+        let now = super::store::now_unix();
+        let mut conn = self.write_conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        Self::refund_attempt(&tx, id, "unavailable", error, now)?;
+        tx.execute(
+            "UPDATE enrichment_queue_v1 SET status='queued',next_attempt_at=?3+?4,
+                updated_at=?3,last_error=?2 WHERE id=?1 AND status='running'",
+            params![id, error, now, retry],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record that the reference source does not know this entity. Agent research
+    /// cannot help, so this never escalates. Rechecks back off for weeks and stop
+    /// once absences and failed lookups together use up the normal budget.
     pub(super) fn defer_absent(&self, id: i64, error: &str) -> Result<()> {
         let now = super::store::now_unix();
         let mut conn = self.write_conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let changed = tx.execute(
-            "UPDATE enrichment_attempts_v1 SET outcome='absent',error=?2,finished_at=?3
-             WHERE queue_id=?1 AND outcome='running'",
-            params![id, error, now],
-        )?;
-        ensure!(changed == 1, "no active enrichment attempt");
+        Self::refund_attempt(&tx, id, "absent", error, now)?;
         let absences: i64 = tx.query_row(
             "SELECT COUNT(*) FROM enrichment_attempts_v1 a JOIN enrichment_queue_v1 q ON q.id=a.queue_id
              WHERE a.queue_id=?1 AND a.cycle=q.cycle AND a.outcome='absent'",
@@ -143,12 +218,21 @@ impl SqliteEnrichmentStore {
             |r| r.get(0),
         )?;
         tx.execute(
-            "UPDATE enrichment_queue_v1 SET status='queued',
-                normal_attempts=normal_attempts-CASE WHEN stage='normal' THEN 1 ELSE 0 END,
-                agent_attempts=agent_attempts-CASE WHEN stage='agent' THEN 1 ELSE 0 END,
-                next_attempt_at=?3+?4,updated_at=?3,last_error=?2
+            "UPDATE enrichment_queue_v1 SET
+                status=CASE WHEN normal_attempts+?5>=?6 THEN 'failed_enrichment' ELSE 'queued' END,
+                stage=CASE WHEN normal_attempts+?5>=?6 THEN 'failed_enrichment' ELSE stage END,
+                next_attempt_at=CASE WHEN normal_attempts+?5>=?6 THEN NULL ELSE ?3+?4 END,
+                completed_at=CASE WHEN normal_attempts+?5>=?6 THEN ?3 ELSE NULL END,
+                updated_at=?3,last_error=?2
              WHERE id=?1 AND status='running'",
-            params![id, error, now, absent_backoff_secs(absences)],
+            params![
+                id,
+                error,
+                now,
+                absent_backoff_secs(absences),
+                absences,
+                MAX_NORMAL_ATTEMPTS
+            ],
         )?;
         tx.commit()?;
         Ok(())
@@ -197,14 +281,14 @@ impl SqliteEnrichmentStore {
             params![id,if error.is_some() {"failed"} else {"succeeded"},error,now])?;
         if let Some(error) = error {
             tx.execute(
-                "UPDATE enrichment_queue_v1 SET
-                    status=CASE WHEN ?3 IS NULL OR agent_attempts>=3 THEN 'failed_enrichment' ELSE 'queued' END,
-                    stage=CASE WHEN ?3 IS NULL OR agent_attempts>=3 THEN 'failed_enrichment'
-                        WHEN normal_attempts>=12 THEN 'agent' ELSE 'normal' END,
-                    next_attempt_at=CASE WHEN ?3 IS NULL OR agent_attempts>=3 THEN NULL ELSE ?4+?3 END,
-                    completed_at=CASE WHEN ?3 IS NULL OR agent_attempts>=3 THEN ?4 ELSE NULL END,
+                &format!("UPDATE enrichment_queue_v1 SET
+                    status=CASE WHEN ?3 IS NULL OR agent_attempts>={MAX_AGENT_ATTEMPTS} THEN 'failed_enrichment' ELSE 'queued' END,
+                    stage=CASE WHEN ?3 IS NULL OR agent_attempts>={MAX_AGENT_ATTEMPTS} THEN 'failed_enrichment'
+                        WHEN normal_attempts>={MAX_NORMAL_ATTEMPTS} THEN 'agent' ELSE 'normal' END,
+                    next_attempt_at=CASE WHEN ?3 IS NULL OR agent_attempts>={MAX_AGENT_ATTEMPTS} THEN NULL ELSE ?4+?3 END,
+                    completed_at=CASE WHEN ?3 IS NULL OR agent_attempts>={MAX_AGENT_ATTEMPTS} THEN ?4 ELSE NULL END,
                     updated_at=?4,last_error=?2
-                 WHERE id=?1 AND status='running'",
+                 WHERE id=?1 AND status='running'"),
                 params![id,error,retry,now])?;
         } else {
             tx.execute(
@@ -229,12 +313,12 @@ impl SqliteEnrichmentStore {
             params![id, reason, now],
         )?;
         tx.execute(
-            "UPDATE enrichment_queue_v1 SET
-                status=CASE WHEN agent_attempts>=3 THEN 'failed_enrichment' ELSE 'queued' END,
-                stage=CASE WHEN agent_attempts>=3 THEN 'failed_enrichment' WHEN normal_attempts>=12 THEN 'agent' ELSE 'normal' END,
+            &format!("UPDATE enrichment_queue_v1 SET
+                status=CASE WHEN agent_attempts>={MAX_AGENT_ATTEMPTS} THEN 'failed_enrichment' ELSE 'queued' END,
+                stage=CASE WHEN agent_attempts>={MAX_AGENT_ATTEMPTS} THEN 'failed_enrichment' WHEN normal_attempts>={MAX_NORMAL_ATTEMPTS} THEN 'agent' ELSE 'normal' END,
                 started_at=NULL,next_attempt_at=NULL,updated_at=?3,last_error=?2,
-                completed_at=CASE WHEN agent_attempts>=3 THEN ?3 ELSE NULL END
-             WHERE id=?1 AND status='running'",params![id,reason,now])?;
+                completed_at=CASE WHEN agent_attempts>={MAX_AGENT_ATTEMPTS} THEN ?3 ELSE NULL END
+             WHERE id=?1 AND status='running'"),params![id,reason,now])?;
         tx.commit()?;
         Ok(())
     }
@@ -272,21 +356,27 @@ mod tests {
         store.begin_enrichment_attempt(claim.id).unwrap()
     }
 
+    fn item(store: &SqliteEnrichmentStore, id: &str) -> EnrichmentQueueItemV1 {
+        store
+            .get_enrichment_queue_item("track", id)
+            .unwrap()
+            .unwrap()
+    }
+    fn sql(store: &SqliteEnrichmentStore, sql: &str) {
+        store.write_conn.lock().unwrap().execute_batch(sql).unwrap();
+    }
+
     #[test]
-    fn absent_source_backs_off_weekly_without_consuming_budget() {
+    fn absent_source_backs_off_weekly_then_gives_up_without_the_agent() {
         let (store, _temp) = setup();
         enqueue(&store, "track");
-        for (n, weeks) in [1, 2, 4, 8, 16, 32, 32].into_iter().enumerate() {
-            let item = attempt(&store);
-            assert_eq!(item.normal_attempts, 1, "absence {n} consumed budget");
+        for (n, weeks) in [1, 2, 4].into_iter().enumerate() {
+            let active = attempt(&store);
             let before = super::super::store::now_unix();
             store
-                .defer_absent_enrichment_queue_item(item.id, "ISRC absent")
+                .defer_absent_enrichment_queue_item(active.id, "ISRC absent")
                 .unwrap();
-            let item = store
-                .get_enrichment_queue_item("track", "track")
-                .unwrap()
-                .unwrap();
+            let item = item(&store, "track");
             assert_eq!(item.status, "queued");
             assert_eq!(item.stage.as_deref(), Some("normal"));
             assert_eq!(item.normal_attempts, 0);
@@ -295,27 +385,124 @@ mod tests {
                 (0..=2).contains(&(delay - weeks * WEEK_SECS)),
                 "absence {n}"
             );
+            sql(&store, "UPDATE enrichment_queue_v1 SET next_attempt_at=0");
+        }
+        let active = attempt(&store);
+        store
+            .defer_absent_enrichment_queue_item(active.id, "ISRC absent")
+            .unwrap();
+        let item = item(&store, "track");
+        assert_eq!(item.status, "failed_enrichment");
+        assert_eq!(item.agent_attempts, 0);
+        assert!(item.next_attempt_at.is_none());
+        assert!(store.retry_enrichment_manually("track", "track").unwrap());
+    }
+
+    #[test]
+    fn busy_source_never_consumes_the_budget() {
+        let (store, _temp) = setup();
+        enqueue(&store, "track");
+        for _ in 0..20 {
+            let active = attempt(&store);
+            assert_eq!(active.normal_attempts, 1);
             store
-                .write_conn
-                .lock()
-                .unwrap()
-                .execute("UPDATE enrichment_queue_v1 SET next_attempt_at=0", [])
+                .postpone_enrichment_queue_item(active.id, "source is busy", 0)
                 .unwrap();
+        }
+        for _ in 0..MAX_NORMAL_ATTEMPTS {
+            let active = attempt(&store);
+            store
+                .fail_enrichment_queue_item(active.id, "unresolved", Some(0))
+                .unwrap();
+        }
+        for _ in 0..3 {
+            let active = attempt(&store);
+            assert_eq!(active.stage.as_deref(), Some("agent"));
+            assert_eq!(active.agent_attempts, 1);
+            store
+                .postpone_enrichment_queue_item(active.id, "source is busy", 3600)
+                .unwrap();
+            let item = item(&store, "track");
+            assert_eq!((item.status.as_str(), item.agent_attempts), ("queued", 0));
+            assert!(store.claim_enrichment_queue_batch(1).unwrap().is_empty());
+            sql(&store, "UPDATE enrichment_queue_v1 SET next_attempt_at=0");
         }
     }
 
     #[test]
-    fn enrichment_budget_is_twelve_normal_then_three_agent_then_terminal_across_restart() {
+    fn upgrade_to_the_short_budget_refunds_busy_attempts_and_retires_once() {
+        const BUSY: &str = "HTTP status server error (503 Service Temporarily Unavailable) for url (https://musicbrainz.org/ws/2/recording)";
+        let (store, temp) = setup();
+        // (id, old normal, old agent, failed, busy, absent) -> (status, normal)
+        let cases = [
+            ("busy", 9, 0, 2, 7, 0, "queued", 2),
+            ("escalated_by_busy", 12, 0, 3, 9, 0, "queued", 3),
+            ("answered", 6, 0, 5, 1, 0, "failed_enrichment", 5),
+            ("mostly_absent", 1, 0, 1, 0, 3, "failed_enrichment", 1),
+            ("absent", 0, 0, 0, 0, 3, "queued", 0),
+            ("agent_done", 12, 1, 3, 9, 0, "failed_enrichment", 3),
+        ];
+        for (id, normal, agent, failed, busy, absent, ..) in cases {
+            enqueue(&store, id);
+            let queue_id = item(&store, id).id;
+            sql(&store, &format!("UPDATE enrichment_queue_v1 SET normal_attempts={normal},agent_attempts={agent},
+                stage=CASE WHEN {normal}>=12 THEN 'agent' ELSE 'normal' END WHERE id={queue_id}"));
+            for (count, outcome, error) in [
+                (failed, "failed", "unresolved"),
+                (busy, "failed", BUSY),
+                (absent, "absent", "ISRC absent"),
+            ] {
+                for _ in 0..count {
+                    sql(&store, &format!("INSERT INTO enrichment_attempts_v1(queue_id,cycle,phase,attempt,started_at,outcome,error)
+                        VALUES({queue_id},1,'normal',1,1,'{outcome}','{error}')"));
+                }
+            }
+        }
+        sql(&store, "DROP TABLE enrichment_short_budget_v1");
+        let reopen = || {
+            SqliteEnrichmentStore::new(
+                temp.path().join("enrichment.db"),
+                &crate::backup::DbRegistry::new(),
+            )
+            .unwrap()
+        };
+        drop(store);
+        let store = reopen();
+        for (id, .., status, normal) in cases {
+            let item = item(&store, id);
+            assert_eq!(
+                (item.status.as_str(), item.normal_attempts),
+                (status, normal),
+                "{id}"
+            );
+            if status == "queued" {
+                assert_eq!(item.stage.as_deref(), Some("normal"), "{id}");
+            }
+        }
+
+        // An item waiting for its one agent attempt survives later restarts.
+        enqueue(&store, "later");
+        sql(&store, "UPDATE enrichment_queue_v1 SET normal_attempts=4,stage='agent' WHERE entity_id='later'");
+        drop(store);
+        let later = item(&reopen(), "later");
+        assert_eq!(
+            (later.status.as_str(), later.stage.as_deref()),
+            ("queued", Some("agent"))
+        );
+    }
+
+    #[test]
+    fn enrichment_budget_is_four_normal_then_one_agent_then_terminal_across_restart() {
         let (mut store, temp) = setup();
         enqueue(&store, "track");
-        for n in 1..=15 {
+        for n in 1..=5 {
             let item = attempt(&store);
             assert_eq!(
                 item.stage.as_deref(),
-                Some(if n <= 12 { "normal" } else { "agent" })
+                Some(if n <= 4 { "normal" } else { "agent" })
             );
-            assert_eq!(item.normal_attempts, n.min(12));
-            assert_eq!(item.agent_attempts, (n - 12).max(0));
+            assert_eq!(item.normal_attempts, n.min(4));
+            assert_eq!(item.agent_attempts, (n - 4).max(0));
             store
                 .record_enrichment_diagnostics(item.id, &json!({"attempt":n}))
                 .unwrap();
@@ -340,17 +527,17 @@ mod tests {
             .unwrap();
         assert_eq!(item.status, "failed_enrichment");
         assert!(item.next_attempt_at.is_none());
-        assert_eq!(item.attempts, 15);
+        assert_eq!(item.attempts, 5);
         let history = store.enrichment_attempt_history(item.id).unwrap();
-        assert_eq!(history.len(), 15);
-        assert_eq!(history[0]["diagnostics"]["attempt"], 15);
-        assert_eq!(history[14]["phase"], "normal");
+        assert_eq!(history.len(), 5);
+        assert_eq!(history[0]["diagnostics"]["attempt"], 5);
+        assert_eq!(history[4]["phase"], "normal");
         assert!(store.retry_enrichment_manually("track", "track").unwrap());
         let next = attempt(&store);
         assert_eq!(next.cycle, 2);
         assert_eq!(next.normal_attempts, 1);
         assert_eq!(next.agent_attempts, 0);
-        assert_eq!(store.enrichment_attempt_history(next.id).unwrap().len(), 16);
+        assert_eq!(store.enrichment_attempt_history(next.id).unwrap().len(), 6);
         store.complete_enrichment_queue_item(next.id).unwrap();
         let done = store
             .get_enrichment_queue_item("track", "track")

@@ -192,7 +192,16 @@ pub trait EnrichmentStore: Send + Sync {
         error: &str,
         retry_after_secs: Option<i64>,
     ) -> Result<()>;
-    /// The reference source has no record of the entity; recheck with backoff.
+    /// The reference source was too busy to answer; try later at no cost to the
+    /// attempt budget.
+    fn postpone_enrichment_queue_item(
+        &self,
+        id: i64,
+        error: &str,
+        retry_after_secs: i64,
+    ) -> Result<()>;
+    /// The reference source has no record of the entity; recheck with backoff,
+    /// then give up.
     fn defer_absent_enrichment_queue_item(&self, id: i64, error: &str) -> Result<()>;
 
     fn get_entity_enrichment_status(
