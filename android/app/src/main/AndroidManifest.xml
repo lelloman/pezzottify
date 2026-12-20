@@ -41,6 +41,17 @@
             </intent-filter>
         </service>
 
+        <!-- One trusted app may find and play music here (docs/app-tools.md). Exported, as
+             it is signed with another key: each call checks the caller's certificate. -->
+        <service
+            android:name=".apptools.AppToolsService"
+            android:exported="true"
+            tools:ignore="ExportedService">
+            <intent-filter>
+                <action android:name="com.lelloman.pezzottify.APP_TOOLS" />
+            </intent-filter>
+        </service>
+
         <receiver
             android:name=".notifications.NotificationActionReceiver"
             android:exported="false" />

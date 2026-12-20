@@ -320,7 +320,7 @@ class GetGenreTracksTool(
 ) : Tool {
     override val spec = ToolSpec(
         name = "get_genre_tracks",
-        description = "Get track IDs for a specific genre. Use the track IDs with the queue tool to play music from this genre. Returns random tracks from the genre.",
+        description = "Get track IDs for a specific genre. Use the track IDs with play_tracks to play music from this genre. Returns random tracks from the genre.",
         inputSchema = mapOf(
             "type" to "object",
             "properties" to mapOf(
@@ -377,7 +377,7 @@ class GetGenreTracksTool(
                             appendLine("- \"$name\" by $artists (ID: $id)")
                         }
                         appendLine()
-                        appendLine("Use queue action=\"add_track\" with these track IDs to play them.")
+                        appendLine("Use play_tracks with these track IDs to play them.")
                     }
                     ToolResult(success = true, data = formatted.trimEnd())
                 }

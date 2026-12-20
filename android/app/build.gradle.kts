@@ -301,6 +301,7 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+        aidl = true
     }
 }
 
@@ -373,6 +374,18 @@ android.defaultConfig {
     // Package visibility for the broker is granted by intent, never by name; unconfigured builds
     // query an unresolvable host and therefore see no broker.
     manifestPlaceholders["oidcBrokerQueryHost"] = if (brokerEnabled) checkNotNull(brokerIssuerHost) else "unconfigured.invalid"
+
+    // The app that may use this one's tools on the same device (docs/app-tools.md).
+    val appToolsPackage = deploymentProperty("appTools.clientPackage").trim()
+    val appToolsCertificate = deploymentProperty("appTools.clientCertificate").trim()
+    require(
+        (appToolsPackage.isEmpty() && appToolsCertificate.isEmpty()) || (
+            appToolsPackage.matches(Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+")) &&
+                appToolsCertificate.matches(Regex("[a-fA-F0-9]{64}"))
+            )
+    ) { "appTools.clientPackage and a 64-hex appTools.clientCertificate must be set together" }
+    buildConfigField("String", "APP_TOOLS_CLIENT_PACKAGE", appToolsPackage.asBuildConfigString())
+    buildConfigField("String", "APP_TOOLS_CLIENT_CERTIFICATE", appToolsCertificate.asBuildConfigString())
 
     // Server config from local.properties
     // An explicit server.baseUrl pins the server: the login flow hides the server field and the

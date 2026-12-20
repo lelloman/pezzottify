@@ -280,6 +280,41 @@ class QueueTool(
 }
 
 /**
+ * Tool to play songs by their IDs.
+ */
+class PlayTracksTool(
+    private val player: PezzottifyPlayer
+) : Tool {
+    override val spec = ToolSpec(
+        name = "play_tracks",
+        description = "Play one or more songs by their track IDs, in order, replacing the current queue. Get track IDs from search_catalog or get_genre_tracks.",
+        inputSchema = mapOf(
+            "type" to "object",
+            "properties" to mapOf(
+                "track_ids" to mapOf(
+                    "type" to "array",
+                    "items" to mapOf("type" to "string"),
+                    "description" to "The track IDs to play"
+                )
+            ),
+            "required" to listOf("track_ids")
+        )
+    )
+
+    override suspend fun execute(input: Map<String, Any?>): ToolResult {
+        val trackIds = (input["track_ids"] as? List<*>).orEmpty()
+            .filterIsInstance<String>().filter { it.isNotBlank() }.take(MAX_TRACKS)
+        if (trackIds.isEmpty()) return ToolResult(success = false, error = "Missing track_ids parameter")
+        player.loadTrackIds(trackIds)
+        return ToolResult(success = true, data = if (trackIds.size == 1) "Started playing the song" else "Started playing ${trackIds.size} songs")
+    }
+
+    private companion object {
+        const val MAX_TRACKS = 200
+    }
+}
+
+/**
  * Tool to play an album.
  */
 class PlayAlbumTool(

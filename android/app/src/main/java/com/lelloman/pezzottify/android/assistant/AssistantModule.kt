@@ -12,6 +12,7 @@ import com.lelloman.pezzottify.android.assistant.tools.ListPlaylistsTool
 import com.lelloman.pezzottify.android.assistant.tools.NowPlayingTool
 import com.lelloman.pezzottify.android.assistant.tools.PlayAlbumTool
 import com.lelloman.pezzottify.android.assistant.tools.PlayPlaylistTool
+import com.lelloman.pezzottify.android.assistant.tools.PlayTracksTool
 import com.lelloman.pezzottify.android.assistant.tools.PlaybackControlTool
 import com.lelloman.pezzottify.android.assistant.tools.PlaybackModeTool
 import com.lelloman.pezzottify.android.assistant.tools.QueueTool
@@ -196,6 +197,7 @@ object AssistantModule {
         val nowPlayingTool = NowPlayingTool(player, metadataProvider)
         val queueTool = QueueTool(player, metadataProvider)
         val playAlbumTool = PlayAlbumTool(player)
+        val playTracksTool = PlayTracksTool(player)
 
         // Playlist tools
         val listPlaylistsTool = ListPlaylistsTool(userPlaylistStore)
@@ -222,6 +224,7 @@ object AssistantModule {
             nowPlayingTool,
             queueTool,
             playAlbumTool,
+            playTracksTool,
             // Playlist tools
             listPlaylistsTool,
             viewPlaylistTool,
@@ -281,12 +284,12 @@ object AssistantModule {
 
                 Play a specific track:
                 1. search_catalog with filter="tracks" → get track ID
-                2. queue action="add_track" with track ID
+                2. play_tracks with the track ID, or queue action="add_track" to add it to what's playing
 
                 Browse and play by genre:
                 1. list_genres to see available genres
                 2. get_genre_tracks with genre name → get track IDs (shuffled by default)
-                3. queue action="add_track" with track IDs to play
+                3. play_tracks with the track IDs
 
                 Current song questions:
                 - Always use now_playing first to get current playback state.
