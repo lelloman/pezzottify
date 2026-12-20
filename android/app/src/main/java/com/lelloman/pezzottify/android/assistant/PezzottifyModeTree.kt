@@ -31,6 +31,7 @@ object PezzottifyModeTree {
         const val NOW_PLAYING = "now_playing"
         const val QUEUE = "queue"
         const val PLAY_ALBUM = "play_album"
+        const val PLAY_TRACKS = "play_tracks"
 
         // Playlist tools
         const val LIST_PLAYLISTS = "list_playlists"
@@ -67,6 +68,7 @@ object PezzottifyModeTree {
         Tools.NOW_PLAYING,
         Tools.QUEUE,
         Tools.PLAY_ALBUM,
+        Tools.PLAY_TRACKS,
         Tools.GET_GENRE_TRACKS
     )
 
@@ -110,7 +112,7 @@ object PezzottifyModeTree {
             id = ModeIds.CATALOG,
             name = "Music Discovery",
             description = "Search and explore the music catalog",
-            toolIds = catalogTools + setOf(Tools.PLAY_ALBUM), // Can play what they find
+            toolIds = catalogTools + setOf(Tools.PLAY_ALBUM, Tools.PLAY_TRACKS), // Can play what they find
             promptInstructions = """
                 Focus on helping the user discover music:
                 - Search for artists, albums, and tracks

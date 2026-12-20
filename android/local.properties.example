@@ -12,6 +12,10 @@ oidc.clientId=your-client-id
 # ignored, and release builds require an HTTPS URL.
 # server.baseUrl=https://music.example.com
 
+# The app on the same device that may use Pezzottify's tools (docs/app-tools.md). Nobody by default.
+# appTools.clientPackage=com.example.assistant
+# appTools.clientCertificate=<64 hex SHA-256 of its signing certificate>
+
 # Assistant provider policy
 # Builds are locked to SimpleAI by default. "user" explicitly enables runtime
 # provider selection and configuration; another provider ID locks that provider.
