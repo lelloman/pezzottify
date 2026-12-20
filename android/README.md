@@ -254,7 +254,10 @@ only covers the Android side.
 ### Building
 
 The Androidoscopy SDK and session UI come from JitPack, pinned to an Androidoscopy
-commit in `gradle/libs.versions.toml`.
+commit in `gradle/libs.versions.toml`. So does Paravoid by default, so building needs
+only JDK 21 and the Android SDK (platform 36), no private registry. The GitHub
+workflow **Android APK** builds both debug APKs on demand, also in a fork (Actions >
+Android APK > Run workflow).
 
 ```bash
 ./gradlew build               # Build all modules
@@ -507,9 +510,9 @@ is imported by the version 2 database migration.
 ## Paravoid packaging
 
 The streaming app also builds a separate Paravoid phone APK, with its own
-`.paravoid` identity. Paravoid comes from the private Fucina Maven registry at the
-`paravoid` version in `gradle/libs.versions.toml`, so the build needs a Fucina read
-token (`FUCINA_MAVEN_TOKEN`). See
+`.paravoid` identity. That variant exists only with `paravoidSource=fucina` (for
+example in `local.properties`), which takes Paravoid from the private Fucina Maven
+registry and needs a read token (`FUCINA_MAVEN_TOKEN`). See
 [PARAVOID.md](PARAVOID.md) for build variants, OAuth callback registration,
 packaging checks and the experimental packaging scope. Normal phone/TV
 variants use the `normal` packaging flavor; the standalone player is unchanged.

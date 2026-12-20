@@ -62,7 +62,7 @@ npm run test:unit
 npm run test:worker
 ```
 
-Android requires the pinned assistant/Paravoid/Androidoscopy source/artifacts,
+With `paravoidSource=fucina` (see `android/PARAVOID.md`), Android requires the pinned assistant/Paravoid/Androidoscopy source/artifacts,
 JDK 21, Android SDK/NDK and native build tooling described in
 `.forgejo/workflows/android.yml`. Use that workflow's exact build and lint commands:
 

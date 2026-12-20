@@ -58,7 +58,7 @@ cp "$shell_dir/baseline-candidate/"* "$baseline/$variant/"
 (
     cd "$repo_root/android"
     ./gradlew ":app:assemble${variant^}" \
-        -PparavoidComplete=true -PparavoidProduction=true \
+        -PparavoidSource=fucina -PparavoidComplete=true -PparavoidProduction=true \
         "-PparavoidTrustPolicy=$trust" "-PparavoidReleaseKey=$key" \
         "-PparavoidPayloadVersion=$payload_version" "-PparavoidShellVersionCode=$shell_version" \
         "-PparavoidBaseline=$baseline" --max-workers=4 >&2

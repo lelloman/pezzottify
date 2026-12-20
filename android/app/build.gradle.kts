@@ -43,6 +43,10 @@ val paravoidProduction = providers.gradleProperty("paravoidProduction").map(Stri
 require(!paravoidProduction || (paravoidComplete && !paravoidAcceptance)) {
     "paravoidProduction requires complete packaging without acceptance mode"
 }
+val paravoidFromFucina = gradle.extra["paravoidFromFucina"] as Boolean
+require(!paravoidComplete || paravoidFromFucina) {
+    "paravoidComplete requires paravoidSource=fucina: JitPack's Paravoid build cannot package shells here, see PARAVOID.md"
+}
 require(!paravoidAcceptance || paravoidComplete) { "paravoidAcceptance requires paravoidComplete=true" }
 require(!providers.gradleProperty("paravoidAcceptanceGeneration").isPresent || paravoidAcceptance) {
     "paravoidAcceptanceGeneration requires paravoidAcceptance=true"
@@ -300,7 +304,8 @@ android {
     }
 }
 
-// Shells use a separate unshrunk release type; normal releases retain R8.
+// Shells use a separate unshrunk release type; normal releases retain R8. They need
+// Fucina's Paravoid build, whose plugins are compiled with this build's Gradle major.
 androidComponents.beforeVariants {
     val shell = it.productFlavors.any { flavor -> flavor.second == "paravoidAndroid" }
     if (shell) {
@@ -309,7 +314,7 @@ androidComponents.beforeVariants {
             paravoidAcceptance -> listOf("debug")
             else -> listOf("debug", "paravoidTestRelease")
         }
-        it.enable = it.buildType in allowedBuildTypes && it.productFlavors.any { flavor -> flavor.second == "phone" }
+        it.enable = paravoidFromFucina && it.buildType in allowedBuildTypes && it.productFlavors.any { flavor -> flavor.second == "phone" }
     } else if (it.buildType in listOf("paravoidTestRelease", "paravoidRelease")) {
         it.enable = false
     }
