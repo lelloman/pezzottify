@@ -218,6 +218,12 @@ internal interface RetrofitApiClient {
         @Body request: SearchRequest,
     ): Response<SearchResponse>
 
+    @POST("/v1/content/search")
+    suspend fun searchResolved(
+        @Header("Authorization") authToken: String,
+        @Body request: SearchRequest,
+    ): Response<List<com.lelloman.pezzottify.android.domain.remoteapi.response.ResolvedSearchResult>>
+
     @GET("/v1/user/liked/{contentType}")
     suspend fun getLikedContent(
         @Header("Authorization") authToken: String,

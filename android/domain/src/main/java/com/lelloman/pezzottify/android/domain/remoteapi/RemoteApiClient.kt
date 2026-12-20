@@ -129,6 +129,13 @@ interface RemoteApiClient {
         excludeUnavailable: Boolean = false
     ): RemoteApiResponse<SearchResponse>
 
+    /** As [search], with each result's name, artists and album, so it can be told apart without fetching it. */
+    suspend fun searchResolved(
+        query: String,
+        filters: List<SearchFilter>? = null,
+        excludeUnavailable: Boolean = false
+    ): RemoteApiResponse<List<com.lelloman.pezzottify.android.domain.remoteapi.response.ResolvedSearchResult>>
+
     /**
      * Perform streaming search with SSE.
      * Returns a Flow that emits SearchSection objects as they arrive.

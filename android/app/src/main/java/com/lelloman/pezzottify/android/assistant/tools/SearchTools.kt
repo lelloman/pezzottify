@@ -1,13 +1,13 @@
 package com.lelloman.pezzottify.android.assistant.tools
 
 import com.lelloman.pezzottify.android.domain.remoteapi.RemoteApiClient
-import com.lelloman.pezzottify.android.domain.remoteapi.response.SearchedItemType
+import com.lelloman.pezzottify.android.domain.remoteapi.response.RemoteApiResponse
+import com.lelloman.pezzottify.android.domain.remoteapi.response.ResolvedSearchResult
 import com.lelloman.pezzottify.android.domain.statics.DiscographyProvider
 import com.lelloman.pezzottify.android.domain.statics.StaticsStore
 import com.lelloman.pezzottify.android.domain.statics.usecase.GetGenres
 import com.lelloman.pezzottify.android.domain.statics.usecase.GetGenreTracks
 import com.lelloman.pezzottify.android.domain.statics.usecase.GetWhatsNew
-import com.lelloman.pezzottify.android.domain.statics.usecase.PerformSearch
 import com.lelloman.simpleaiassistant.tool.Tool
 import com.lelloman.simpleaiassistant.tool.ToolResult
 import com.lelloman.simpleaiassistant.tool.ToolSpec
@@ -20,10 +20,10 @@ import java.util.Locale
  * Tool to search the music catalog for tracks, albums, and artists.
  * By default, excludes unavailable content (most users want to play music).
  * Set include_unavailable=true to explore/discover unavailable content.
+ * The server names each result, so none needs to be on the device already.
  */
 class SearchCatalogTool(
-    private val performSearch: PerformSearch,
-    private val staticsStore: StaticsStore
+    private val remoteApiClient: RemoteApiClient,
 ) : Tool {
     override val spec = ToolSpec(
         name = "search_catalog",
@@ -68,66 +68,93 @@ class SearchCatalogTool(
             else -> null // "all" - no filter
         }
 
-        return performSearch(query, filters, excludeUnavailable = !includeUnavailable).fold(
-            onSuccess = { results ->
+        return when (val response = remoteApiClient.searchResolved(query, filters, excludeUnavailable = !includeUnavailable)) {
+            is RemoteApiResponse.Success -> {
+                val results = response.data
                 if (results.isEmpty()) {
                     val hint = if (!includeUnavailable) " Try with include_unavailable=true to search all content." else ""
                     ToolResult(success = true, data = "No results found for \"$query\".$hint")
                 } else {
-                    val limitedResults = results.take(limit)
                     val formatted = buildString {
                         appendLine("Found ${results.size} results for \"$query\":")
-                        limitedResults.forEach { (id, type) ->
-                            val displayInfo = getDisplayInfo(id, type)
-                            appendLine("- $displayInfo")
-                        }
+                        results.take(limit).forEach { appendLine("- ${describe(it, includeUnavailable)}") }
                         if (results.size > limit) {
                             appendLine("(showing first $limit of ${results.size} results)")
                         }
                     }
                     ToolResult(success = true, data = formatted.trimEnd())
                 }
-            },
-            onFailure = { error ->
-                ToolResult(success = false, error = "Search failed: ${error.message ?: "Unknown error"}")
             }
-        )
-    }
-
-    private suspend fun getDisplayInfo(id: String, type: SearchedItemType): String {
-        return when (type) {
-            SearchedItemType.Track -> {
-                val track = staticsStore.getTrack(id).firstOrNull()
-                if (track != null) {
-                    val artistNames = getArtistNames(track.artistsIds)
-                    "[Track] \"${track.name}\" by $artistNames (ID: $id)"
-                } else {
-                    "[Track] ID: $id"
-                }
-            }
-            SearchedItemType.Album -> {
-                val album = staticsStore.getAlbum(id).firstOrNull()
-                if (album != null) {
-                    val artistNames = getArtistNames(album.artistsIds)
-                    "[Album] \"${album.name}\" by $artistNames (ID: $id)"
-                } else {
-                    "[Album] ID: $id"
-                }
-            }
-            SearchedItemType.Artist -> {
-                val artist = staticsStore.getArtist(id).firstOrNull()
-                if (artist != null) {
-                    "[Artist] \"${artist.name}\" (ID: $id)"
-                } else {
-                    "[Artist] ID: $id"
-                }
-            }
+            is RemoteApiResponse.Error -> ToolResult(success = false, error = "Search failed: ${response.javaClass.simpleName}")
         }
     }
 
-    private suspend fun getArtistNames(artistIds: List<String>): String {
-        val names = artistIds.mapNotNull { staticsStore.getArtist(it).firstOrNull()?.name }
-        return if (names.isNotEmpty()) names.joinToString(", ") else "Unknown Artist"
+    private fun describe(result: ResolvedSearchResult, showAvailability: Boolean): String = when (result) {
+        is ResolvedSearchResult.Track ->
+            "[Track] \"${result.name}\" by ${artists(result.artistsIdsNames)} (ID: ${result.id}, album ID: ${result.albumId})" +
+                availability(result.availability, showAvailability)
+        is ResolvedSearchResult.Album -> {
+            val year = result.year?.takeIf { it > 0 }?.let { " ($it)" }.orEmpty()
+            "[Album] \"${result.name}\" by ${artists(result.artistsIdsNames)}$year (ID: ${result.id})" +
+                availability(result.availability, showAvailability)
+        }
+        is ResolvedSearchResult.Artist -> "[Artist] \"${result.name}\" (ID: ${result.id})"
+    }
+
+    private fun artists(idsNames: List<List<String>>): String =
+        idsNames.mapNotNull { it.getOrNull(1) }.joinToString(", ").ifEmpty { "Unknown Artist" }
+
+    private fun availability(value: String, show: Boolean) = if (show) " [$value]" else ""
+}
+
+/**
+ * Tool to list an album's tracks, to tell versions apart or pick one to play.
+ */
+class GetAlbumTracksTool(
+    private val remoteApiClient: RemoteApiClient,
+) : Tool {
+    override val spec = ToolSpec(
+        name = "get_album_tracks",
+        description = "List an album's tracks, with their track IDs, by album ID (from search_catalog or get_artist_discography). Use it to see what an album contains or to play some of its songs with play_tracks.",
+        inputSchema = mapOf(
+            "type" to "object",
+            "properties" to mapOf(
+                "album_id" to mapOf(
+                    "type" to "string",
+                    "description" to "The album ID"
+                )
+            ),
+            "required" to listOf("album_id")
+        )
+    )
+
+    override suspend fun execute(input: Map<String, Any?>): ToolResult {
+        val albumId = input["album_id"] as? String
+            ?: return ToolResult(success = false, error = "Missing album_id parameter")
+        return when (val response = remoteApiClient.getAlbum(albumId)) {
+            is RemoteApiResponse.Success -> {
+                val album = response.data
+                val tracks = album.discs.flatMap { it.tracks }
+                val formatted = buildString {
+                    val artists = album.artists.joinToString(", ") { it.name }.ifEmpty { "Unknown Artist" }
+                    val year = album.album.releaseDate?.take(4)?.let { " ($it)" }.orEmpty()
+                    appendLine("\"${album.album.name}\" by $artists$year, ${tracks.size} tracks:")
+                    val discs = album.discs.size > 1
+                    tracks.forEach { track ->
+                        val number = if (discs) "${track.discNumber}.${track.trackNumber}" else "${track.trackNumber}"
+                        appendLine("$number. \"${track.name}\" (${duration(track.durationMs)}) (ID: ${track.id})")
+                    }
+                }
+                ToolResult(success = true, data = formatted.trimEnd())
+            }
+            RemoteApiResponse.Error.NotFound -> ToolResult(success = false, error = CatalogCheck.unknownAlbum(albumId))
+            is RemoteApiResponse.Error -> ToolResult(success = false, error = "Couldn't get the album: ${response.javaClass.simpleName}")
+        }
+    }
+
+    private fun duration(millis: Long): String {
+        val seconds = millis / 1000
+        return "%d:%02d".format(seconds / 60, seconds % 60)
     }
 }
 

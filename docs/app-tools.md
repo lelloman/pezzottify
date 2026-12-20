@@ -48,7 +48,9 @@ queue (`AppTools.OFFERED`). Those that create, change or delete playlists are
 left out until the calling app can ask the user first.
 
 A call that starts music answers when a second of it has played, with what is
-playing. The assistant's own tools answer as soon as they have asked the player.
+playing. A play tool given an album or track the catalog doesn't have
+answers at once with `failed`, saying so, rather than waiting for music that
+won't come. The assistant's own tools answer as soon as they have asked the player.
 
 The service's declaration is in the shell's manifest, so it needs a new
 Paravoid shell (see `android/PARAVOID.md`); the tools themselves can change in

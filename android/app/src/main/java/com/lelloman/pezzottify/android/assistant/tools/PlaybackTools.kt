@@ -283,7 +283,8 @@ class QueueTool(
  * Tool to play songs by their IDs.
  */
 class PlayTracksTool(
-    private val player: PezzottifyPlayer
+    private val player: PezzottifyPlayer,
+    private val catalog: CatalogCheck? = null,
 ) : Tool {
     override val spec = ToolSpec(
         name = "play_tracks",
@@ -305,6 +306,8 @@ class PlayTracksTool(
         val trackIds = (input["track_ids"] as? List<*>).orEmpty()
             .filterIsInstance<String>().filter { it.isNotBlank() }.take(MAX_TRACKS)
         if (trackIds.isEmpty()) return ToolResult(success = false, error = "Missing track_ids parameter")
+        val unknown = catalog?.unknownTracks(trackIds).orEmpty()
+        if (unknown.isNotEmpty()) return ToolResult(success = false, error = CatalogCheck.unknownTracks(unknown))
         player.loadTrackIds(trackIds)
         return ToolResult(success = true, data = if (trackIds.size == 1) "Started playing the song" else "Started playing ${trackIds.size} songs")
     }
@@ -318,11 +321,12 @@ class PlayTracksTool(
  * Tool to play an album.
  */
 class PlayAlbumTool(
-    private val player: PezzottifyPlayer
+    private val player: PezzottifyPlayer,
+    private val catalog: CatalogCheck? = null,
 ) : Tool {
     override val spec = ToolSpec(
         name = "play_album",
-        description = "Play an album by its ID, replacing the current queue. Get album IDs from search_catalog or get_artist_discography.",
+        description = "Play an album by its ID, replacing the current queue. Get album IDs from search_catalog or get_artist_discography, and see its tracks with get_album_tracks.",
         inputSchema = mapOf(
             "type" to "object",
             "properties" to mapOf(
@@ -343,6 +347,9 @@ class PlayAlbumTool(
         val albumId = input["album_id"] as? String
             ?: return ToolResult(success = false, error = "Missing album_id parameter")
         val startTrackId = input["start_track_id"] as? String
+        if (catalog?.albumIsUnknown(albumId) == true) {
+            return ToolResult(success = false, error = CatalogCheck.unknownAlbum(albumId))
+        }
 
         player.loadAlbum(albumId, startTrackId)
         return ToolResult(success = true, data = "Started playing album")
