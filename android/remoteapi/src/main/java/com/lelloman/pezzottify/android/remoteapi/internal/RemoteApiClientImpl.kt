@@ -392,6 +392,24 @@ internal class RemoteApiClientImpl(
             .returnFromRetrofitResponse()
     }
 
+    override suspend fun searchResolved(
+        query: String,
+        filters: List<RemoteApiClient.SearchFilter>?,
+        excludeUnavailable: Boolean
+    ): RemoteApiResponse<List<com.lelloman.pezzottify.android.domain.remoteapi.response.ResolvedSearchResult>> = catchingNetworkError {
+        getRetrofit()
+            .searchResolved(
+                authToken,
+                SearchRequest(
+                    query = query,
+                    filters = filters?.map { it.name.lowercase() },
+                    excludeUnavailable = excludeUnavailable,
+                    resolve = true,
+                )
+            )
+            .returnFromRetrofitResponse()
+    }
+
     override suspend fun getLikedContent(contentType: String): RemoteApiResponse<List<String>> =
         catchingNetworkError {
             getRetrofit()

@@ -19,6 +19,9 @@ import com.lelloman.pezzottify.android.assistant.tools.QueueTool
 import com.lelloman.pezzottify.android.assistant.tools.RemoveTracksFromPlaylistTool
 import com.lelloman.pezzottify.android.assistant.tools.RenamePlaylistTool
 import com.lelloman.pezzottify.android.assistant.tools.SearchCatalogTool
+import com.lelloman.pezzottify.android.assistant.tools.CatalogCheck
+import com.lelloman.pezzottify.android.assistant.tools.GetAlbumTracksTool
+import com.lelloman.pezzottify.android.domain.remoteapi.RemoteApiClient
 import com.lelloman.pezzottify.android.assistant.tools.SkipTrackTool
 import com.lelloman.pezzottify.android.assistant.tools.ViewPlaylistTool
 import com.lelloman.pezzottify.android.assistant.tools.WhatsNewTool
@@ -31,7 +34,6 @@ import com.lelloman.pezzottify.android.domain.statics.StaticsStore
 import com.lelloman.pezzottify.android.domain.statics.usecase.GetWhatsNew
 import com.lelloman.pezzottify.android.domain.statics.usecase.GetGenres
 import com.lelloman.pezzottify.android.domain.statics.usecase.GetGenreTracks
-import com.lelloman.pezzottify.android.domain.statics.usecase.PerformSearch
 import com.lelloman.pezzottify.android.domain.usercontent.UserPlaylistStore
 import com.lelloman.pezzottify.android.logger.LoggerFactory
 import com.lelloman.simpleaiassistant.util.AssistantLogger
@@ -173,7 +175,7 @@ object AssistantModule {
     fun provideToolRegistry(
         player: PezzottifyPlayer,
         metadataProvider: PlaybackMetadataProvider,
-        performSearch: PerformSearch,
+        remoteApiClient: RemoteApiClient,
         staticsStore: StaticsStore,
         discographyProvider: DiscographyProvider,
         getWhatsNew: GetWhatsNew,
@@ -184,7 +186,9 @@ object AssistantModule {
         diagnostics:com.lelloman.simpleaiassistant.diagnostics.DiagnosticRecorder,
     ): ToolRegistry {
         // Catalog/Search tools
-        val searchCatalogTool = SearchCatalogTool(performSearch, staticsStore)
+        val catalogCheck = CatalogCheck(staticsStore, remoteApiClient)
+        val searchCatalogTool = SearchCatalogTool(remoteApiClient)
+        val getAlbumTracksTool = GetAlbumTracksTool(remoteApiClient)
         val getArtistDiscographyTool = GetArtistDiscographyTool(discographyProvider, staticsStore)
         val whatsNewTool = WhatsNewTool(getWhatsNew)
         val listGenresTool = ListGenresTool(getGenres)
@@ -196,8 +200,8 @@ object AssistantModule {
         val playbackModeTool = PlaybackModeTool(player)
         val nowPlayingTool = NowPlayingTool(player, metadataProvider)
         val queueTool = QueueTool(player, metadataProvider)
-        val playAlbumTool = PlayAlbumTool(player)
-        val playTracksTool = PlayTracksTool(player)
+        val playAlbumTool = PlayAlbumTool(player, catalogCheck)
+        val playTracksTool = PlayTracksTool(player, catalogCheck)
 
         // Playlist tools
         val listPlaylistsTool = ListPlaylistsTool(userPlaylistStore)
@@ -213,6 +217,7 @@ object AssistantModule {
         val allTools = listOf(
             // Catalog tools
             searchCatalogTool,
+            getAlbumTracksTool,
             getArtistDiscographyTool,
             whatsNewTool,
             listGenresTool,
