@@ -18,7 +18,7 @@ payload_version="$(git -C "$repo_root" rev-list --count HEAD)"
 (
     cd "$repo_root/android"
     ./gradlew :app:assembleParavoidAndroidPhoneParavoidRelease \
-        -PparavoidComplete=true -PparavoidProduction=true \
+        -PparavoidSource=fucina -PparavoidComplete=true -PparavoidProduction=true \
         "-PparavoidTrustPolicy=$trust" "-PparavoidReleaseKey=$key" \
         "-PparavoidPayloadVersion=$payload_version" --max-workers=4 >&2
 )

@@ -2,10 +2,11 @@
 
 The Android app uses a Paravoid commit build, not a public release (none has been
 released yet): the `paravoid` version in `gradle/libs.versions.toml` is a
-12-character paravoid-android commit, published as
-`com.lelloman.paravoid:<module>:<commit>` to the private Fucina Maven registry
-(`https://fucina.homelab/api/packages/lelloman/maven`). This app uses the
-`<commit>-gradle9-bt36` build of it. Paravoid's Gradle plugins are Groovy and must
+12-character paravoid-android commit. By default JitPack's public build of it is
+used, which builds every normal variant but no shell. With `paravoidSource=fucina`
+it is the `<commit>-gradle9-bt36` build, published as
+`com.lelloman.paravoid:<module>:<version>` to the private Fucina Maven registry
+(`https://fucina.homelab/api/packages/lelloman/maven`). Paravoid's Gradle plugins are Groovy and must
 be compiled by the same Gradle major as the app, and Gradle 9 uses Groovy 4 (a
 Gradle 8 build of the plugins fails at payload packaging here). The shell runtime
 classes must also match the installed shell byte for byte: shell 0.5.1939 was built
@@ -15,14 +16,19 @@ published build it is built with. The same version pins the
 core and Hilt Gradle plugins and the API and runtime libraries. Changing it changes
 the shell runtime and contract, so it needs a new shell before any payload.
 It adds the `paravoidPackaging` dimension: `normal` and `paravoidAndroid`.
-Paravoid phone/debug and phone/paravoidTestRelease are enabled by default; the
+With `paravoidSource=fucina`, Paravoid phone/debug and phone/paravoidTestRelease are enabled; the
 production opt-in enables phone/paravoidRelease. Normal
 phone/TV build types remain available. Shell TV (LEANBACK) and shrinking are not
 supported yet.
 
 ## Build
 
-Gradle resolves Paravoid from Fucina, which needs LAN or VPN access, Fucina's CA
+The shell variants below need Fucina's Paravoid build. Select it with
+`paravoidSource=fucina` in `local.properties` or `~/.gradle/gradle.properties`, or
+with `-PparavoidSource=fucina`. CI and the publish scripts always set it, and
+complete packaging refuses to run without it.
+
+Fucina needs LAN or VPN access, Fucina's CA
 in the JDK trust store and a package read token. The token comes from
 `FUCINA_MAVEN_TOKEN`, else the file named by `FUCINA_MAVEN_TOKEN_FILE`, else
 `~/.config/fucina/lellodesign-maven-consume.token`. No Paravoid checkout is needed.
@@ -34,7 +40,8 @@ No credentials or release signing files are included in this branch.
 
 ```sh
 ANDROID_HOME=/path/to/sdk ./gradlew \
-  :app:assembleNormalPhoneDebug :app:assembleParavoidAndroidPhoneDebug
+  :app:assembleNormalPhoneDebug :app:assembleParavoidAndroidPhoneDebug \
+  -PparavoidSource=fucina
 ```
 
 The normal app keeps minSdk 24; the experiment uses
@@ -48,6 +55,7 @@ production-signed release. Normal builds do not expose this test build type.
 ```sh
 ANDROID_HOME=/path/to/sdk ./gradlew \
   :app:assembleParavoidAndroidPhoneParavoidTestRelease \
+  -PparavoidSource=fucina \
   -PconnectionPropertiesFile=/path/to/original/android/local.properties
 ```
 
@@ -146,6 +154,7 @@ python3 prepare-paravoid-test-keys.py \
   --application-id com.lelloman.pezzottify.android.paravoid \
   --output /tmp/pezzottify-paravoid-test-keys
 ./gradlew :app:assembleParavoidAndroidPhoneDebug \
+  -PparavoidSource=fucina \
   -PparavoidComplete=true \
   -PparavoidTrustPolicy=/tmp/pezzottify-paravoid-test-keys/trust.json \
   -PparavoidReleaseKey=/tmp/pezzottify-paravoid-test-keys/release.der
@@ -177,6 +186,7 @@ Never regenerate this identity for an update or substitute disposable fixture ke
 
 ```sh
 ./gradlew :app:assembleParavoidAndroidPhoneParavoidRelease \
+  -PparavoidSource=fucina \
   -PparavoidComplete=true -PparavoidProduction=true \
   -PparavoidTrustPolicy=.paravoid-signing/trust.json \
   -PparavoidReleaseKey=.paravoid-signing/release.pk8 \

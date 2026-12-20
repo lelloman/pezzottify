@@ -92,6 +92,8 @@ jobs:
       image: ${{ vars.CI_ANDROID_IMAGE }}
     env:
       FUCINA_MAVEN_TOKEN: ${{ secrets.FUCINA_MAVEN_TOKEN }}
+      # Test the Paravoid build that releases use, not the default JitPack one.
+      ORG_GRADLE_PROJECT_paravoidSource: fucina
     defaults:
       run:
         working-directory: android
