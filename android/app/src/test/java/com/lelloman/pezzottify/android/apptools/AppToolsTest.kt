@@ -20,7 +20,6 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -65,12 +64,12 @@ class AppToolsTest {
     private fun String.field(name: String) = parse(this)[name]?.jsonPrimitive?.content
 
     /** The player plays what it is given after a while, a second at a time. */
-    private fun TestScope.music(scope: CoroutineScope, afterMillis: Long = 500) {
+    private fun music(scope: CoroutineScope, afterMillis: Long = 500, loaded: PlaybackPlaylist = mockk()) {
         every { player.loadTrackIds(any()) } answers {
             playing.value = true
             scope.launch {
                 delay(afterMillis)
-                playlist.value = mockk()
+                playlist.value = loaded
                 for (second in 0..30) {
                     progress.value = second
                     delay(1_000)
@@ -126,6 +125,33 @@ class AppToolsTest {
     }
 
     @Test
+    fun `the same album again is heard too`() = runTest {
+        val album = mockk<PlaybackPlaylist>()
+        playlist.value = album
+        playing.value = true
+        progress.value = 57
+        music(backgroundScope, loaded = album)
+        assertThat(tools().run("play_tracks", """{"track_ids":["t1"]}""").field("output")).contains("Wuthering Heights")
+        // And after it was refused, when nothing plays.
+        playing.value = false
+        progress.value = 0
+        assertThat(tools().run("play_tracks", """{"track_ids":["t1"]}""").field("output")).contains("Wuthering Heights")
+    }
+
+    @Test
+    fun `what played before isn't taken for the new music`() = runTest {
+        playlist.value = mockk()
+        playing.value = true
+        backgroundScope.launch {
+            for (second in 57..200) {
+                progress.value = second
+                delay(1_000)
+            }
+        }
+        assertThat(tools().run("play_tracks", """{"track_ids":["t1"]}""").field("code")).isEqualTo(AppTools.NOT_STARTED)
+    }
+
+    @Test
     fun `music that doesn't start is an error`() = runTest {
         assertThat(tools().run("play_tracks", """{"track_ids":["t1"]}""").field("code")).isEqualTo(AppTools.NOT_STARTED)
         every { player.loadTrackIds(any()) } answers {
@@ -133,7 +159,7 @@ class AppToolsTest {
         }
         val failed = tools().run("play_tracks", """{"track_ids":["t1"]}""")
         assertThat(failed.field("code")).isEqualTo(AppTools.NOT_STARTED)
-        assertThat(failed.field("error")).contains("No connection")
+        assertThat(failed.field("error")).isEqualTo("The music didn't start: No connection.")
     }
 
     @Test

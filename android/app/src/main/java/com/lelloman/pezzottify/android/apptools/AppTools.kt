@@ -66,17 +66,16 @@ class AppTools(
         if (auth !is AuthState.LoggedIn) return error(SIGNED_OUT, "Nobody is signed in to Pezzottify on this device.")
 
         val starts = startsMusic(name, arguments)
-        val before = player.playbackPlaylist.value
-        val errorBefore = player.playerError.value
+        val before = Before(player.playbackPlaylist.value, player.isPlaying.value, player.playerError.value)
         val result = tool.execute(arguments.mapValues { fromJson(it.value) })
         if (!result.success) return error(FAILED, result.error ?: "It didn't work.")
         if (starts != Starts.No) {
             val heard = withTimeoutOrNull(startTimeoutMillis) {
-                awaitMusic(if (starts == Starts.Loads) before else null, starts, errorBefore)
+                awaitMusic(before, starts)
             }
             if (heard != true) {
-                val reason = player.playerError.value?.takeIf { it != errorBefore }?.message
-                return error(NOT_STARTED, "The music didn't start" + (reason?.let { ": $it" } ?: "."))
+                val reason = player.playerError.value?.takeIf { it !== before.error }?.message?.trimEnd('.')
+                return error(NOT_STARTED, "The music didn't start" + reason?.let { ": $it" }.orEmpty() + ".")
             }
             val playing = tools().firstOrNull { it.spec.name == NOW_PLAYING }?.execute(emptyMap())?.data?.toString()
             return output(playing?.takeUnless { it.startsWith("Nothing") } ?: "Playing.")
@@ -84,18 +83,28 @@ class AppTools(
         return output(result.data?.toString() ?: "Done.")
     }
 
+    /** The player as a call finds it. */
+    private class Before(val playlist: Any?, val playing: Boolean, val error: Any?)
+
     /** True once a second of music has gone by; false when the player fails. */
-    private suspend fun awaitMusic(before: Any?, starts: Starts, errorBefore: Any?): Boolean {
+    private suspend fun awaitMusic(before: Before, starts: Starts): Boolean {
         var last: Int? = null
+        // What played until now may go on while the new music loads. The same
+        // album again doesn't change the playlist: its time going back shows it.
+        var ours = starts == Starts.Resumes || !before.playing
         while (true) {
             val error = player.playerError.value
-            if (error != null && error !== errorBefore) return false
+            if (error != null && error !== before.error) return false
             val loaded = player.playbackPlaylist.value
-            if (loaded != null && (starts == Starts.Resumes || loaded !== before)) {
-                val now = player.currentTrackProgressSec.value
-                val previous = last
-                if (player.isPlaying.value && now != null && previous != null && now > previous) return true
-                last = now ?: 0
+            val now = player.currentTrackProgressSec.value ?: 0
+            val previous = last
+            if (!ours && (loaded !== before.playlist || (previous != null && now < previous))) {
+                ours = true
+                last = now
+            } else if (ours && loaded != null && player.isPlaying.value && previous != null && now > previous) {
+                return true
+            } else {
+                last = now
             }
             delay(POLL_MILLIS)
         }
