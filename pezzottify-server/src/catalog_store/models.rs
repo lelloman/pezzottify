@@ -358,6 +358,30 @@ pub enum DiscographySort {
     ReleaseDate,
 }
 
+/// One playable track of the library, with what a structured search filters on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LibraryTrackRow {
+    pub id: String,
+    pub name: String,
+    pub disc_number: i32,
+    pub track_number: i32,
+    pub popularity: i32,
+    pub duration_ms: i64,
+    pub album_id: String,
+    pub album_name: String,
+    /// As stored: `YYYY`, `YYYY-MM` or `YYYY-MM-DD`.
+    pub album_release_date: String,
+    /// Every credited artist with its role, in credit order.
+    pub artists: Vec<LibraryArtistCredit>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LibraryArtistCredit {
+    pub id: String,
+    pub name: String,
+    pub role: ArtistRole,
+}
+
 /// Artist's discography with pagination
 #[derive(Clone, Debug, Serialize)]
 pub struct ArtistDiscography {

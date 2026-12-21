@@ -79,6 +79,7 @@ pub(super) fn content_read_routes(
         .route("/popular", get(get_popular_content))
         .route("/featured/albums", get(get_featured_albums))
         .route("/batch", post(post_batch_content))
+        .route("/library/find", post(find_in_library))
         .route("/genre/{name}/radio", get(get_genre_radio))
         .merge(cacheable_catalog_routes)
         .merge(embeddings::read_routes())

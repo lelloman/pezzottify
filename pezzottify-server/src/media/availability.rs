@@ -425,6 +425,9 @@ impl CatalogStore for MediaCatalogView {
     fn get_available_album_track_ids(&self, _album_id: &str) -> Result<Vec<String>> {
         self.inner.get_available_album_track_ids(_album_id)
     }
+    fn list_library_tracks(&self) -> Result<Vec<LibraryTrackRow>> {
+        self.inner.list_library_tracks()
+    }
     fn get_artist_greatest_hits_track_ids(&self, artist_id: &str) -> Result<Vec<String>> {
         self.inner.get_artist_greatest_hits_track_ids(artist_id)
     }

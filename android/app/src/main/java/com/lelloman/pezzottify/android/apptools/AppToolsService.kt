@@ -48,12 +48,17 @@ class AppToolsService : Service() {
 
         override fun run(callId: String, tool: String, input: String, callback: IAppToolCallback) {
             checkCaller()
+            AppToolsActivity.started()
             scope.launch {
-                val result = tools.run(tool, input)
                 try {
-                    callback.onResult(callId, result)
-                } catch (_: RemoteException) {
-                    // The app that asked is gone.
+                    val result = tools.run(tool, input)
+                    try {
+                        callback.onResult(callId, result)
+                    } catch (_: RemoteException) {
+                        // The app that asked is gone.
+                    }
+                } finally {
+                    AppToolsActivity.finished()
                 }
             }
         }

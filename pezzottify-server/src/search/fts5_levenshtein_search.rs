@@ -3500,6 +3500,11 @@ mod tests {
         }
 
         impl CatalogStore for MockCatalogStore {
+            fn list_library_tracks(
+                &self,
+            ) -> anyhow::Result<Vec<crate::catalog_store::LibraryTrackRow>> {
+                Ok(Vec::new())
+            }
             fn get_artist_json(&self, _id: &str) -> anyhow::Result<Option<serde_json::Value>> {
                 Ok(None)
             }

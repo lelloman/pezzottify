@@ -791,3 +791,61 @@ async fn test_batch_content_requires_authentication() {
 
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn test_find_in_library_by_artist_title_and_year() {
+    let server = TestServer::builder().with_available_catalog().spawn().await;
+    let client = TestClient::authenticated(server.base_url.clone()).await;
+    let find = |body: serde_json::Value| {
+        client
+            .client
+            .post(format!("{}/v1/content/library/find", server.base_url))
+            .json(&body)
+            .send()
+    };
+
+    let response = find(serde_json::json!({"artist": "jazz ensemble", "title": "jazz"}))
+        .await
+        .unwrap();
+    let status = response.status();
+    let found: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{found}");
+    let mut ids: Vec<&str> = found["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|track| track["id"].as_str().unwrap())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, vec![TRACK_4_ID, TRACK_5_ID]);
+    assert_eq!(found["matched_artists"]["artist"][0]["id"], ARTIST_2_ID);
+    assert_eq!(found["tracks"][0]["album"]["name"], ALBUM_2_TITLE);
+    assert_eq!(found["tracks"][0]["album"]["year"], 2023);
+    assert_eq!(found["tracks"][0]["artists"][0]["role"], "main");
+
+    let response = find(serde_json::json!({"artist": ARTIST_1_NAME, "group_by": "albums"}))
+        .await
+        .unwrap();
+    let found: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(found["albums"][0]["id"], ALBUM_1_ID);
+    assert_eq!(found["albums"][0]["matching_track_count"], 3);
+    assert_eq!(found["albums"][0]["matching_tracks"][0]["id"], TRACK_1_ID);
+
+    let response = find(serde_json::json!({"text": "opening", "year_to": 2000}))
+        .await
+        .unwrap();
+    let found: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(found["total"], 0);
+
+    // A refusal says why, for the caller to read.
+    let response = find(serde_json::json!({"composer": "nobody at all"}))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let refused: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(refused["code"], "library_find_refused");
+    assert!(refused["message"]
+        .as_str()
+        .unwrap()
+        .contains("nobody at all"));
+}

@@ -565,6 +565,10 @@ pub trait CatalogStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Every available track with its album and artist credits, for the library search.
+    /// No default: a wrapping store that forgot to forward it would search an empty library.
+    fn list_library_tracks(&self) -> Result<Vec<super::LibraryTrackRow>>;
+
     /// All available artist tracks, ranked by popularity and deduplicated by ISRC.
     fn get_artist_greatest_hits_track_ids(&self, _artist_id: &str) -> Result<Vec<String>> {
         Ok(Vec::new())

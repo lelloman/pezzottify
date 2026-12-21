@@ -2432,6 +2432,65 @@ impl CatalogStore for SqliteCatalogStore {
         Ok(track_ids)
     }
 
+    fn list_library_tracks(&self) -> Result<Vec<LibraryTrackRow>> {
+        let conn = self.get_read_conn();
+        let conn = conn.lock().unwrap();
+
+        // Two passes rather than one GROUP_CONCAT: names may hold any separator.
+        let mut tracks_stmt = conn.prepare_cached(
+            "SELECT t.rowid, t.id, t.name, t.disc_number, t.track_number, t.popularity,
+                    t.duration_ms, a.id, a.name, a.release_date
+             FROM tracks t
+             INNER JOIN albums a ON a.rowid = t.album_rowid
+             WHERE t.track_available = 1",
+        )?;
+        let mut rows: Vec<LibraryTrackRow> = Vec::new();
+        let mut index_by_rowid: std::collections::HashMap<i64, usize> =
+            std::collections::HashMap::new();
+        let mut query = tracks_stmt.query([])?;
+        while let Some(row) = query.next()? {
+            index_by_rowid.insert(row.get(0)?, rows.len());
+            rows.push(LibraryTrackRow {
+                id: row.get(1)?,
+                name: row.get(2)?,
+                disc_number: row.get(3)?,
+                track_number: row.get(4)?,
+                popularity: row.get(5)?,
+                duration_ms: row.get(6)?,
+                album_id: row.get(7)?,
+                album_name: row.get(8)?,
+                album_release_date: row.get(9)?,
+                artists: Vec::new(),
+            });
+        }
+        drop(query);
+
+        let mut credits_stmt = conn.prepare_cached(
+            "SELECT ta.track_rowid, ar.id, ar.name, ta.role
+             FROM track_artists ta
+             INNER JOIN tracks t ON t.rowid = ta.track_rowid
+             INNER JOIN artists ar ON ar.rowid = ta.artist_rowid
+             WHERE t.track_available = 1
+             ORDER BY ta.track_rowid, ta.rowid",
+        )?;
+        let mut query = credits_stmt.query([])?;
+        while let Some(row) = query.next()? {
+            let Some(&index) = index_by_rowid.get(&row.get::<_, i64>(0)?) else {
+                continue;
+            };
+            let role = row
+                .get::<_, Option<i32>>(3)?
+                .map(ArtistRole::from_db_int)
+                .unwrap_or(ArtistRole::MainArtist);
+            rows[index].artists.push(LibraryArtistCredit {
+                id: row.get(1)?,
+                name: row.get(2)?,
+                role,
+            });
+        }
+        Ok(rows)
+    }
+
     fn get_artist_greatest_hits_track_ids(&self, artist_id: &str) -> Result<Vec<String>> {
         // Resolve the artist's track rowids once before checking availability. A correlated
         // EXISTS scans every available track and repeats the artist-credit lookup per row.

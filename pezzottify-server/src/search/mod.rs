@@ -1,6 +1,7 @@
 mod candidate_provider;
 mod fts5_levenshtein_search;
 mod levenshtein;
+pub mod library_find;
 mod organic_indexer;
 pub mod quick_rank;
 mod relevance_filter;

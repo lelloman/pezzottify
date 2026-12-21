@@ -129,6 +129,15 @@ interface RemoteApiClient {
         excludeUnavailable: Boolean = false
     ): RemoteApiResponse<SearchResponse>
 
+    /**
+     * Structured search of the playable library. A request the server refuses (no such
+     * artist, nothing to search for) answers [RemoteApiResponse.Error.Unknown] with the
+     * server's own explanation.
+     */
+    suspend fun findInLibrary(
+        request: com.lelloman.pezzottify.android.domain.remoteapi.response.LibraryFindRequest,
+    ): RemoteApiResponse<com.lelloman.pezzottify.android.domain.remoteapi.response.LibraryFindResponse>
+
     /** As [search], with each result's name, artists and album, so it can be told apart without fetching it. */
     suspend fun searchResolved(
         query: String,
