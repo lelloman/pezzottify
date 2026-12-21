@@ -142,7 +142,10 @@ impl FileHandler {
                     .map_err(|e| FileHandlerError::ZipError(e.to_string()))?;
 
                 let is_dir = file.is_dir();
-                let filename = file.name().to_string();
+                let filename = file
+                    .name()
+                    .map_err(|e| FileHandlerError::ZipError(e.to_string()))?
+                    .into_owned();
 
                 // Read content while holding the ZipFile
                 let mut content = Vec::new();

@@ -64,10 +64,10 @@ unicode-segmentation = "1.12.0"
 urlencoding = "2.1"
 uuid = { version = "1.11", features = ["v4"] }
 walkdir = "2.5"
-zip = "2.2"
+zip = "9.0"
 reqwest = { version = "0.12", features = ["json", "stream", "blocking", "multipart"] }
 openidconnect = "4.0"
-jsonwebtoken = "9"
+jsonwebtoken = "10"
 indicatif = "0.17"
 mockall = { version = "0.13", optional = true }
 ## TODO: uncomment when rustentia is published on crates.io
