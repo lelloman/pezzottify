@@ -25,7 +25,7 @@ RUN npm run build
 # ------------------------------------------
 # 2️⃣ Rust build stage
 # ------------------------------------------
-FROM rust:1.91.1 AS rust-builder
+FROM rust:1.100.0 AS rust-builder
 
 # Give rustc worker threads more stack for optimized release compilation.
 ENV RUST_MIN_STACK=33554432

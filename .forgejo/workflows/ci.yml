@@ -40,7 +40,7 @@ jobs:
       - name: Install Rust toolchain
         uses: https://github.com/dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.96.0
+          toolchain: 1.100.1
           components: clippy,rustfmt
 
       - name: Cache cargo
