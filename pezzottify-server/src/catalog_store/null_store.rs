@@ -50,6 +50,10 @@ impl CatalogStore for NullCatalogStore {
         Ok(None)
     }
 
+    fn list_library_tracks(&self) -> Result<Vec<super::LibraryTrackRow>> {
+        Ok(Vec::new())
+    }
+
     fn get_discography(
         &self,
         _id: &str,

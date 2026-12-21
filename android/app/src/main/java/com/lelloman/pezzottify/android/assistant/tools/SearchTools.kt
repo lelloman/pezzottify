@@ -1,9 +1,10 @@
 package com.lelloman.pezzottify.android.assistant.tools
 
 import com.lelloman.pezzottify.android.domain.remoteapi.RemoteApiClient
+import com.lelloman.pezzottify.android.domain.remoteapi.response.DiscographyAlbum
 import com.lelloman.pezzottify.android.domain.remoteapi.response.RemoteApiResponse
+import com.lelloman.pezzottify.android.domain.statics.AlbumAvailability
 import com.lelloman.pezzottify.android.domain.remoteapi.response.ResolvedSearchResult
-import com.lelloman.pezzottify.android.domain.statics.DiscographyProvider
 import com.lelloman.pezzottify.android.domain.statics.StaticsStore
 import com.lelloman.pezzottify.android.domain.statics.usecase.GetGenres
 import com.lelloman.pezzottify.android.domain.statics.usecase.GetGenreTracks
@@ -27,7 +28,7 @@ class SearchCatalogTool(
 ) : Tool {
     override val spec = ToolSpec(
         name = "search_catalog",
-        description = "Search the music catalog for tracks, albums, and artists. Only returns playable content by default - unavailable content is excluded. Use include_unavailable=true only for discovery/exploration purposes.",
+        description = "Quick search of the music catalog for tracks, albums and artists by a few words. Only returns playable content by default; include_unavailable=true shows the rest of the catalog too. To search the library precisely (by composer, performer, title words, album, years), use find_music instead.",
         inputSchema = mapOf(
             "type" to "object",
             "properties" to mapOf(
@@ -159,22 +160,24 @@ class GetAlbumTracksTool(
 }
 
 /**
- * Tool to get an artist's discography (albums) by artist ID.
- * Use this after finding an artist via search_catalog to get their albums.
+ * An artist's playable albums, from the server (the phone's own copy of the catalog
+ * may not hold them): their own albums and those they appear on.
  */
 class GetArtistDiscographyTool(
-    private val discographyProvider: DiscographyProvider,
-    private val staticsStore: StaticsStore
+    private val remoteApiClient: RemoteApiClient,
 ) : Tool {
     override val spec = ToolSpec(
         name = "get_artist_discography",
-        description = "Get an artist's albums by artist ID (from search_catalog). Returns album IDs that can be used with play_album.",
+        description = "List the playable albums of an artist (by artist ID from search_catalog or find_music): " +
+            "their own albums, then those they appear on (compilations, or a composer's works played by others). " +
+            "Returns album IDs for play_album and get_album_tracks. To find what an artist plays or composed " +
+            "by title, use find_music.",
         inputSchema = mapOf(
             "type" to "object",
             "properties" to mapOf(
                 "artist_id" to mapOf(
                     "type" to "string",
-                    "description" to "The artist ID to get albums for"
+                    "description" to "The artist ID"
                 )
             ),
             "required" to listOf("artist_id")
@@ -182,40 +185,48 @@ class GetArtistDiscographyTool(
     )
 
     override suspend fun execute(input: Map<String, Any?>): ToolResult {
-        val artistId = input["artist_id"] as? String
+        val artistId = (input["artist_id"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
             ?: return ToolResult(success = false, error = "Missing artist_id parameter")
 
-        val artist = staticsStore.getArtist(artistId).firstOrNull()
-        val albumIds = discographyProvider.getAlbumIdsForArtist(artistId)
-
-        if (albumIds.isEmpty()) {
-            return ToolResult(
-                success = false,
-                error = "No albums found for artist ID: $artistId"
-            )
+        val own = when (val response = remoteApiClient.getArtistDiscography(artistId, limit = PAGE, appearsOn = false)) {
+            is RemoteApiResponse.Success -> response.data
+            RemoteApiResponse.Error.NotFound -> return ToolResult(success = false, error = "There is no artist with ID $artistId.")
+            is RemoteApiResponse.Error -> return ToolResult(success = false, error = "Couldn't get the discography: ${response.javaClass.simpleName}")
         }
+        val appearsOn = (remoteApiClient.getArtistDiscography(artistId, limit = PAGE, appearsOn = true)
+            as? RemoteApiResponse.Success)?.data
+        val name = (remoteApiClient.getArtist(artistId) as? RemoteApiResponse.Success)?.data?.artist?.name ?: artistId
 
-        // Fetch all albums and sort by date (newest first)
-        val albums = albumIds.mapNotNull { albumId ->
-            staticsStore.getAlbum(albumId).firstOrNull()?.let { albumId to it }
-        }.sortedByDescending { it.second.date }
-
-        val formatted = buildString {
-            val artistName = artist?.name ?: artistId
-            appendLine("Discography for \"$artistName\" (${albums.size} albums):")
-            appendLine()
-            for ((albumId, album) in albums) {
-                val year = if (album.date > 0) " (${album.date})" else ""
-                appendLine("- \"${album.name}\"$year (ID: $albumId)")
-            }
-            // Show any albums we couldn't fetch
-            val missingIds = albumIds.filter { id -> albums.none { it.first == id } }
-            for (albumId in missingIds) {
-                appendLine("- Album ID: $albumId")
-            }
+        // The server lists playable albums first.
+        val ownPlayable = own.albums.filter { it.albumAvailability != AlbumAvailability.Missing }
+        val appearsPlayable = appearsOn?.albums.orEmpty()
+            .filter { it.albumAvailability != AlbumAvailability.Missing && ownPlayable.none { own -> own.id == it.id } }
+        if (ownPlayable.isEmpty() && appearsPlayable.isEmpty()) {
+            return ToolResult(success = true, data = "None of $name's albums can be played. Try find_music with their name.")
         }
+        return ToolResult(success = true, data = buildString {
+            if (ownPlayable.isNotEmpty()) {
+                appendLine("$name's playable albums (${ownPlayable.size}):")
+                ownPlayable.sortedByDescending { it.releaseDate.orEmpty() }.forEach { appendLine("- ${describe(it)}") }
+            }
+            if (appearsPlayable.isNotEmpty()) {
+                appendLine("Playable albums $name appears on (${appearsPlayable.size}):")
+                appearsPlayable.sortedByDescending { it.releaseDate.orEmpty() }.forEach { appendLine("- ${describe(it)}") }
+            }
+            if (own.hasMore || appearsOn?.hasMore == true) {
+                append("Only the first $PAGE of each list were checked; find_music with the artist finds the rest.")
+            }
+        }.trimEnd())
+    }
 
-        return ToolResult(success = true, data = formatted.trimEnd())
+    private fun describe(album: DiscographyAlbum): String {
+        val year = album.releaseDate?.take(4)?.let { " ($it)" }.orEmpty()
+        val partial = if (album.albumAvailability == AlbumAvailability.Partial) " [partly playable]" else ""
+        return "\"${album.name}\"$year (ID: ${album.id})$partial"
+    }
+
+    private companion object {
+        const val PAGE = 100
     }
 }
 

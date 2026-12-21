@@ -1157,6 +1157,7 @@ impl ServerState {
             playback_session_manager,
             db_registry,
             maintenance: MaintenanceHandle::default(),
+            library_index: Default::default(),
         }
     }
 }

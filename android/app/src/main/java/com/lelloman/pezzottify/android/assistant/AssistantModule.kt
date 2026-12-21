@@ -7,7 +7,10 @@ import com.lelloman.pezzottify.android.assistant.tools.AddPlaylistToQueueTool
 import com.lelloman.pezzottify.android.assistant.tools.AddTracksToPlaylistTool
 import com.lelloman.pezzottify.android.assistant.tools.CreatePlaylistTool
 import com.lelloman.pezzottify.android.assistant.tools.DeletePlaylistTool
+import com.lelloman.pezzottify.android.assistant.tools.FindMusicTool
 import com.lelloman.pezzottify.android.assistant.tools.GetArtistDiscographyTool
+import com.lelloman.pezzottify.android.assistant.tools.GetWorkRecordingsTool
+import com.lelloman.pezzottify.android.assistant.tools.SearchWorksTool
 import com.lelloman.pezzottify.android.assistant.tools.ListPlaylistsTool
 import com.lelloman.pezzottify.android.assistant.tools.NowPlayingTool
 import com.lelloman.pezzottify.android.assistant.tools.PlayAlbumTool
@@ -189,7 +192,10 @@ object AssistantModule {
         val catalogCheck = CatalogCheck(staticsStore, remoteApiClient)
         val searchCatalogTool = SearchCatalogTool(remoteApiClient)
         val getAlbumTracksTool = GetAlbumTracksTool(remoteApiClient)
-        val getArtistDiscographyTool = GetArtistDiscographyTool(discographyProvider, staticsStore)
+        val getArtistDiscographyTool = GetArtistDiscographyTool(remoteApiClient)
+        val findMusicTool = FindMusicTool(remoteApiClient)
+        val searchWorksTool = SearchWorksTool(remoteApiClient)
+        val getWorkRecordingsTool = GetWorkRecordingsTool(remoteApiClient)
         val whatsNewTool = WhatsNewTool(getWhatsNew)
         val listGenresTool = ListGenresTool(getGenres)
         val getGenreTracksTool = GetGenreTracksTool(getGenreTracks, staticsStore)
@@ -217,6 +223,9 @@ object AssistantModule {
         val allTools = listOf(
             // Catalog tools
             searchCatalogTool,
+            findMusicTool,
+            searchWorksTool,
+            getWorkRecordingsTool,
             getAlbumTracksTool,
             getArtistDiscographyTool,
             whatsNewTool,
@@ -287,8 +296,12 @@ object AssistantModule {
                 2. get_artist_discography with artist ID → get album IDs
                 3. play_album with album ID
 
+                Find something precise in the library (a piece, a performer, a composer, years):
+                1. find_music with the fields you know, e.g. performer + composer + title words
+                2. play_tracks with the track IDs, or play_album with the album ID
+
                 Play a specific track:
-                1. search_catalog with filter="tracks" → get track ID
+                1. search_catalog with filter="tracks" (or find_music) → get track ID
                 2. play_tracks with the track ID, or queue action="add_track" to add it to what's playing
 
                 Browse and play by genre:

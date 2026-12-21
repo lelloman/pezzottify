@@ -156,6 +156,8 @@ pub struct ServerState {
     pub db_registry: GuardedDbRegistry,
     /// Server-wide maintenance mode flag, persisted in `server_state`.
     pub maintenance: MaintenanceHandle,
+    /// The playable library held in memory for structured search.
+    pub library_index: SharedLibraryIndex,
 }
 
 impl FromState<ServerState> for super::lifecycle::RuntimeTasks {
@@ -184,6 +186,16 @@ impl FromState<ServerState> for GuardedSearchVault {
 impl FromState<ServerState> for GuardedUserManager {
     fn from_state(input: &ServerState) -> Self {
         input.user_manager.clone()
+    }
+}
+
+/// The library search index, shared by every request.
+#[derive(Clone, Default)]
+pub struct SharedLibraryIndex(pub Arc<crate::search::library_find::LibraryIndex>);
+
+impl FromState<ServerState> for SharedLibraryIndex {
+    fn from_state(input: &ServerState) -> Self {
+        input.library_index.clone()
     }
 }
 

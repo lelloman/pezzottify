@@ -281,6 +281,42 @@ async fn get_genre_radio(
     }
 }
 
+/// `POST /v1/content/library/find`: structured search of the playable library
+/// (`crate::search::library_find`).
+async fn find_in_library(
+    Extract(_session): Extract<Session>,
+    State(database): State<DatabaseHandles>,
+    State(index): State<super::state::SharedLibraryIndex>,
+    Json(request): Json<crate::search::library_find::FindRequest>,
+) -> Response {
+    let catalog = database.catalog_read.clone();
+    let snapshot = match index
+        .0
+        .snapshot(|| async move {
+            catalog
+                .run(DbPriority::Interactive, |store| store.list_library_tracks())
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))
+        })
+        .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) => return ApiError::internal("library index", error).into_response(),
+    };
+    // Matching walks the whole library: keep it off the async workers.
+    match database
+        .catalog_read
+        .run(DbPriority::Interactive, move |_| Ok(snapshot.find(&request)))
+        .await
+    {
+        Ok(Ok(found)) => Json(found).into_response(),
+        Ok(Err(refused)) => {
+            ApiError::bad_request("library_find_refused", refused.0).into_response()
+        }
+        Err(error) => ApiError::from(error).into_response(),
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct WorkQuery {
     #[serde(default)]

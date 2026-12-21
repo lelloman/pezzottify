@@ -218,6 +218,12 @@ internal interface RetrofitApiClient {
         @Body request: SearchRequest,
     ): Response<SearchResponse>
 
+    @POST("/v1/content/library/find")
+    suspend fun findInLibrary(
+        @Header("Authorization") authToken: String,
+        @Body request: com.lelloman.pezzottify.android.domain.remoteapi.response.LibraryFindRequest,
+    ): Response<com.lelloman.pezzottify.android.domain.remoteapi.response.LibraryFindResponse>
+
     @POST("/v1/content/search")
     suspend fun searchResolved(
         @Header("Authorization") authToken: String,

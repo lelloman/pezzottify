@@ -83,6 +83,8 @@ import java.net.URLEncoder
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNamingStrategy
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
@@ -390,6 +392,22 @@ internal class RemoteApiClientImpl(
                 )
             )
             .returnFromRetrofitResponse()
+    }
+
+    override suspend fun findInLibrary(
+        request: com.lelloman.pezzottify.android.domain.remoteapi.response.LibraryFindRequest,
+    ): RemoteApiResponse<com.lelloman.pezzottify.android.domain.remoteapi.response.LibraryFindResponse> = catchingNetworkError {
+        val response = getRetrofit().findInLibrary(authToken, request)
+        if (response.code() == 400) {
+            // The server says what it couldn't do: no such artist, nothing to search for.
+            val explanation = runCatching {
+                val body = response.errorBody()?.string().orEmpty()
+                jsonConverter.parseToJsonElement(body).jsonObject["message"]?.jsonPrimitive?.content
+            }.getOrNull()
+            RemoteApiResponse.Error.Unknown(explanation ?: response.message(), 400)
+        } else {
+            response.returnFromRetrofitResponse()
+        }
     }
 
     override suspend fun searchResolved(

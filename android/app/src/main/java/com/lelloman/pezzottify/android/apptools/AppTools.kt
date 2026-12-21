@@ -143,6 +143,9 @@ class AppTools(
         /** Nothing here deletes or edits; that needs a confirmation of its own first. */
         val OFFERED = listOf(
             "search_catalog",
+            "find_music",
+            "search_works",
+            "get_work_recordings",
             "get_album_tracks",
             "get_artist_discography",
             "whats_new",
