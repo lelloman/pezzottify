@@ -197,6 +197,9 @@ export function mockPlugin() {
       misses.clear();
       return json(res, { ok: true });
     }
+    // Public, like the real one: it must answer signed-out clients too.
+    if (path === "/v1/status")
+      return json(res, { enabled: false, message: null, estimated_end: null });
     if (path === "/v1/auth/login") {
       state.loggedIn = true;
       return json(res, { success: true });
@@ -618,6 +621,40 @@ export function mockPlugin() {
       );
     if (path === "/v1/admin/online-users")
       return json(res, { count: 1, handles: ["design-demo"] });
+    if (path === "/v1/admin/media-cache")
+      return json(res, {
+        enabled: true,
+        caches: list([
+          {
+            name: "ssd",
+            path: "/cache/media",
+            max_bytes: 53687091200,
+            allocated_bytes: 32212254720,
+            reserved_bytes: 12582912,
+            lru: true,
+            fills: 4210,
+            fill_errors: 2,
+            evictions: 318,
+            eviction_errors: 0,
+          },
+        ]),
+        audio: {
+          hits: 1840,
+          misses: 212,
+          errors: 1,
+          fallback_reads: 212,
+          hit_ratio: 1840 / 2052,
+        },
+        image: {
+          hits: 9120,
+          misses: 430,
+          errors: 0,
+          fallback_reads: 430,
+          hit_ratio: 9120 / 9550,
+        },
+        fills_skipped_capacity: 0,
+        fills_skipped_busy: 6,
+      });
     if (path === "/v1/admin/storage")
       return json(res, {
         total_bytes: 1234567890,
@@ -836,55 +873,47 @@ export function mockPlugin() {
           },
         ]),
       );
-    if (path === "/v1/admin/bug-reports")
-      return json(
-        res,
-        list([
-          {
-            id: "report-1",
-            title: "Lyrics stop following after seeking",
-            user_handle: "design-demo",
-            client_type: "web",
-            created_at: 1780000000000,
-            size_bytes: 12480,
-          },
-          {
-            id: "report-2",
-            title: "Playback pauses when switching devices",
-            user_handle: "marco",
-            client_type: "android",
-            created_at: 1779900000000,
-            size_bytes: 3200,
-          },
-        ]),
-      );
-    if (/^\/v1\/admin\/bug-report\/report-[12]$/.test(path)) {
-      const isWeb = path.endsWith("report-1");
-      return json(res, {
-        id: isWeb ? "report-1" : "report-2",
-        description: isWeb
-          ? "After seeking forward during a song, the lyrics stay on the previous verse.\nClosing and reopening the lyrics view makes them follow playback again."
-          : "I transferred playback from my phone to the browser. The new device showed the song but playback remained paused.",
-        client_version: isWeb
-          ? "web · design preview"
-          : "android · design preview",
-        device_info: isWeb
-          ? "Chromium · Linux · 1440 × 900"
-          : "Pixel 8 · Android 15",
-        logs: Array.from(
-          { length: 36 },
-          (_, i) =>
-            `[12:34:${String(i).padStart(2, "0")}] ${i === 8 ? "WARN lyrics position has not advanced after seek" : "DEBUG playback state: playing, position=" + i * 1000 + "ms, device=browser"}`,
-        ).join("\n"),
-        attachments: isWeb
-          ? JSON.stringify([
-              "data:image/svg+xml," +
-                encodeURIComponent(
-                  '<svg xmlns="http://www.w3.org/2000/svg" width="480" height="300"><rect width="480" height="300" fill="#121212"/><text x="28" y="48" fill="white" font-size="24" font-family="sans-serif">Golden Hour</text><text x="28" y="95" fill="#b3b3b3" font-size="16" font-family="sans-serif">Lyrics preview</text><text x="28" y="165" fill="white" font-size="22" font-family="sans-serif">We watch the morning light</text><rect x="28" y="248" width="424" height="4" fill="#535353"/><rect x="28" y="248" width="170" height="4" fill="#1ed760"/></svg>',
-                ),
-            ])
-          : null,
-      });
+    if (path.startsWith("/v1/admin/reports")) {
+      const reports = list([
+        {
+          id: "report-1",
+          kind: "bug",
+          category: "playback",
+          status: "new",
+          version: 1,
+          title: "Lyrics stop following after seeking",
+          description:
+            "After seeking forward during a song, the lyrics stay on the previous verse.\nClosing and reopening the lyrics view makes them follow playback again.",
+          user_handle: "design-demo",
+          client_type: "web",
+          client_version: "design preview",
+          device_info: "Chromium · Linux · 1440 × 900",
+          created_at: 1780000000000,
+          duplicate_of: null,
+          attachments: [],
+        },
+        {
+          id: "report-2",
+          kind: "bug",
+          category: "playback",
+          status: "investigating",
+          version: 2,
+          title: "Playback pauses when switching devices",
+          description:
+            "I transferred playback from my phone to the browser. The new device showed the song but playback remained paused.",
+          user_handle: "marco",
+          client_type: "android",
+          client_version: "design preview",
+          device_info: "Pixel 8 · Android 15",
+          created_at: 1779900000000,
+          duplicate_of: null,
+          attachments: [],
+        },
+      ]);
+      if (path === "/v1/admin/reports")
+        return json(res, { items: reports, next_cursor: null });
+      const report = reports.find((r) => path === `/v1/admin/reports/${r.id}`);
+      if (report) return json(res, report);
     }
     if (path === "/v1/download/admin/proxy")
       return json(res, {

@@ -32,7 +32,8 @@ try {
       console.log(`CHECK ${width} ${name}`);
       await page.goto(origin + path);
       await page.waitForLoadState("networkidle");
-      assert.equal(new URL(page.url()).pathname, path);
+      const { pathname, search } = new URL(page.url());
+      assert.equal(pathname + search, path);
       assert.ok((await page.locator("main").innerText()).trim());
       assert.ok(
         await page

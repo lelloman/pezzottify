@@ -93,6 +93,9 @@ export const permissions = [
   "EditCatalog",
   "RequestContent",
   "UploadContent",
+  "TriageReports",
+  "ViewReportDiagnostics",
+  "ManageReportIntegrations",
 ];
 export const genres = [...new Set(artists.flatMap((a) => a.genres))].map(
   (name) => ({ name, artwork_url: genreArtwork(name), track_count: 24 }),
