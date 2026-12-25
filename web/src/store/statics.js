@@ -1,6 +1,7 @@
 import { defineStore } from "pinia";
 import { reactive } from "vue";
 import { useRemoteStore } from "./remote";
+import { persistItem, STATICS_CACHE_PREFIX } from "../utils/storage";
 
 export const useStaticsStore = defineStore("statics", () => {
   const remoteStore = useRemoteStore();
@@ -12,7 +13,7 @@ export const useStaticsStore = defineStore("statics", () => {
   };
 
   const getStoredItemKey = (itemType, itemId) => {
-    return `statics_${itemType}_${itemId}`;
+    return `${STATICS_CACHE_PREFIX}${itemType}_${itemId}`;
   };
 
   const loadFetchItemFromStorage = (itemType, itemId) => {
@@ -165,14 +166,11 @@ export const useStaticsStore = defineStore("statics", () => {
           // A catalog invalidation during the request requires one fresh load.
           // Discard the old response without publishing it or caching it.
           if (revision !== entry.revision) continue;
-          try {
-            localStorage.setItem(
-              getStoredItemKey(itemType, itemId),
-              JSON.stringify(fetchedItem),
-            );
-          } catch {
-            // Quota/privacy failures do not discard successfully loaded data.
-          }
+          // Quota/privacy failures do not discard successfully loaded data.
+          persistItem(
+            getStoredItemKey(itemType, itemId),
+            JSON.stringify(fetchedItem),
+          );
           entry.ref.error = null;
           entry.ref.item = fetchedItem;
           return fetchedItem;

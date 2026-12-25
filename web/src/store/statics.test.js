@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createPinia, setActivePinia, defineStore } from "pinia";
 import { reactive, computed } from "vue";
+import { persistItem, STATICS_CACHE_PREFIX } from "../utils/storage.js";
 
 function harness() {
   setActivePinia(createPinia());
@@ -28,8 +29,10 @@ function harness() {
     "defineStore",
     "reactive",
     "useRemoteStore",
+    "persistItem",
+    "STATICS_CACHE_PREFIX",
     source + "\nreturn useStaticsStore;",
-  )(defineStore, reactive, () => remote);
+  )(defineStore, reactive, () => remote, persistItem, STATICS_CACHE_PREFIX);
   return { store: useStore(), requests, storage };
 }
 const flush = async () => {

@@ -11,7 +11,7 @@ import MaintenanceView from "./views/MaintenanceView.vue";
 import { useMaintenanceStore } from "./store/maintenance";
 import { onMaintenance } from "./services/maintenanceEvents";
 import {
-  handlePlaybackShortcut,
+  createPlaybackShortcuts,
   pausePlaybackDuringMaintenance,
 } from "./utils/playbackShortcuts";
 
@@ -55,25 +55,27 @@ watch(
   { immediate: true }
 );
 
-function handleKeyDown(event) {
-  handlePlaybackShortcut(event, {
-    isMaintenanceActive: () => showMaintenance.value,
-    playback,
-  });
-}
+const shortcuts = createPlaybackShortcuts({
+  isMaintenanceActive: () => showMaintenance.value,
+  playback,
+});
 function retrySession() {
   window.location.reload();
 }
 pausePlaybackDuringMaintenance(showMaintenance, playback);
 
 onMounted(() => {
-  window.addEventListener("keydown", handleKeyDown);
+  window.addEventListener("pointerdown", shortcuts.pointerdown, true);
+  window.addEventListener("keydown", shortcuts.keydown);
+  window.addEventListener("keyup", shortcuts.keyup);
   maintenance.fetchStatus();
   maintenanceTimer = window.setInterval(() => maintenance.fetchStatus(), 60000);
   stopMaintenanceEvents = onMaintenance((state) => maintenance.apply(state));
 });
 onUnmounted(() => {
-  window.removeEventListener("keydown", handleKeyDown);
+  window.removeEventListener("pointerdown", shortcuts.pointerdown, true);
+  window.removeEventListener("keydown", shortcuts.keydown);
+  window.removeEventListener("keyup", shortcuts.keyup);
   window.clearInterval(maintenanceTimer);
   stopMaintenanceEvents?.();
 });

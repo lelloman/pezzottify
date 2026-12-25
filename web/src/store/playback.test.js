@@ -11,13 +11,14 @@ import {
   appendRadioBatch,
 } from "../utils/radioContinuation.js";
 import * as gravity from "../utils/gravity.js";
+import { persistItem } from "../utils/storage.js";
 
 const ids = (count) => Array.from({ length: count }, (_, i) => `track-${i}`);
-function harness() {
+function harness(saved = {}) {
   setActivePinia(createPinia());
   globalThis.requestAnimationFrame = () => 1;
   globalThis.cancelAnimationFrame = () => {};
-  const storage = new Map();
+  const storage = new Map(Object.entries(saved));
   globalThis.localStorage = {
     getItem: (key) => storage.get(key) ?? null,
     setItem: (key, value) => storage.set(key, String(value)),
@@ -87,6 +88,7 @@ function harness() {
     "appendRadioBatch",
     "gravity",
     "setPlaybackActivityProvider",
+    "persistItem",
     source + "\nreturn usePlaybackStore;",
   );
   const useStore = factory(
@@ -106,6 +108,7 @@ function harness() {
     appendRadioBatch,
     gravity,
     () => {},
+    persistItem,
   );
   return { store: useStore(), calls, remote, user, storage, smartRequests };
 }
@@ -605,4 +608,16 @@ test("stop dismisses a pending playback error", async () => {
   assert.match(store.pendingPlayback.message, /Could not create radio/);
   store.stop();
   assert.equal(store.pendingPlayback, null);
+});
+
+test("a saved playlist index past the saved history restores the last queue", () => {
+  const { store } = harness({
+    playlistsHistory: JSON.stringify([
+      { context: {}, tracksIds: ["a", "b"], type: "USER_MIX" },
+    ]),
+    currentPlaylistIndex: "3",
+    currentTrackIndex: "1",
+  });
+  assert.deepEqual(store.currentPlaylist.tracksIds, ["a", "b"]);
+  assert.equal(store.currentTrackId, "b");
 });
