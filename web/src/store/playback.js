@@ -20,6 +20,7 @@ import {
 } from "../utils/radioContinuation";
 import * as gravity from "../utils/gravity";
 import { setPlaybackActivityProvider } from "../services/power";
+import { persistItem } from "../utils/storage";
 
 export const usePlaybackStore = defineStore("playback", () => {
   const staticsStore = useStaticsStore();
@@ -215,10 +216,15 @@ export const usePlaybackStore = defineStore("playback", () => {
     if (savedPlaylistsHistory) {
       playlistsHistory.value = JSON.parse(savedPlaylistsHistory);
       if (playlistsHistory.value && playlistsHistory.value.length > 0) {
-        const savedCurrentPlaylistIndex =
-          localStorage.getItem("currentPlaylistIndex") ||
-          playlistsHistory.value.length - 1;
-        currentPlaylistIndex.value = Number.parseInt(savedCurrentPlaylistIndex);
+        // The index may not match the history if one of the two failed to save.
+        const lastPlaylistIndex = playlistsHistory.value.length - 1;
+        const savedPlaylistIndex = Number.parseInt(
+          localStorage.getItem("currentPlaylistIndex"),
+        );
+        currentPlaylistIndex.value =
+          savedPlaylistIndex >= 0 && savedPlaylistIndex <= lastPlaylistIndex
+            ? savedPlaylistIndex
+            : lastPlaylistIndex;
 
         const loadedTrackIndex = localStorage.getItem("currentTrackIndex");
         if (loadedTrackIndex) {
@@ -270,33 +276,33 @@ export const usePlaybackStore = defineStore("playback", () => {
 
   // Save state watchers
   const savePlaylistHistory = (history) =>
-    localStorage.setItem("playlistsHistory", JSON.stringify(history));
+    persistItem("playlistsHistory", JSON.stringify(history));
 
   watch(playlistsHistory, (newHistory) => {
     savePlaylistHistory(newHistory);
   });
   watch(muted, (newMuted) => {
-    localStorage.setItem("muted", newMuted);
+    persistItem("muted", newMuted);
   });
   watch(volume, (newVolume) => {
-    localStorage.setItem("volume", newVolume);
+    persistItem("volume", newVolume);
   });
   watch(currentTrackIndex, (newIndex) => {
     if (Number.isInteger(newIndex)) {
-      localStorage.setItem("currentTrackIndex", newIndex);
+      persistItem("currentTrackIndex", newIndex);
     }
   });
   watch(currentPlaylistIndex, (newIndex) => {
     if (Number.isInteger(newIndex)) {
-      localStorage.setItem("currentPlaylistIndex", newIndex);
+      persistItem("currentPlaylistIndex", newIndex);
     }
   });
 
   let lastSecProgressSaved = 0;
   const persistProgressPercent = () => {
-    localStorage.setItem("progressPercent", progressPercent.value);
+    persistItem("progressPercent", progressPercent.value);
     lastSecProgressSaved = progressSec.value || 0;
-    localStorage.setItem("progressSec", progressSec.value);
+    persistItem("progressSec", progressSec.value);
   };
 
   watch(progressSec, (newSec) => {
