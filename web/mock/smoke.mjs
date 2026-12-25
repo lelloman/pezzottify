@@ -32,7 +32,8 @@ try {
   for (const [name, path] of screens.filter(([n]) => n !== "Login")) {
     await page.goto(origin + path);
     await page.waitForLoadState("networkidle");
-    assert.equal(new URL(page.url()).pathname, path, `${name} route`);
+    const { pathname, search } = new URL(page.url());
+    assert.equal(pathname + search, path, `${name} route`);
     assert.ok(
       (await page.locator("main").innerText()).trim(),
       `${name} has content`,
@@ -199,7 +200,7 @@ try {
   await page.getByRole("button", { name: "Apply and open app" }).click();
   await page.waitForURL(origin + "/login");
   // Exercise the actual callback screen through the local OIDC adapter.
-  await page.getByRole("button", { name: /sign in with/i }).click();
+  await page.locator(".oidc-button").click();
   await page.waitForURL(origin + "/");
   assert.equal((await api.get(origin + "/v1/auth/session")).status(), 200);
   console.log("PASS empty scenario, login and callback");
