@@ -12,7 +12,9 @@ oidc.clientId=your-client-id
 # ignored, and release builds require an HTTPS URL.
 # server.baseUrl=https://music.example.com
 
-# The app on the same device that may use Pezzottify's tools (docs/app-tools.md). Nobody by default.
+# The apps on the same device that may use Pezzottify's tools (docs/app-tools.md). Nobody by default.
+# appTools.clients=com.example.tv=<64 hex SHA-256 of its signing certificate>,com.example.other=<...>
+# Or, for one app:
 # appTools.clientPackage=com.example.assistant
 # appTools.clientCertificate=<64 hex SHA-256 of its signing certificate>
 

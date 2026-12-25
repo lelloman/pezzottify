@@ -1,15 +1,16 @@
 # Tools for another app on the device
 
-**Status**: Implemented (Android). Used by Ugo, the household assistant.
+**Status**: Implemented (Android). Used by Ugo, the household assistant, and by
+PezzotTV on a TV, for its remote's assistant.
 
-One trusted app on the same phone can find and play music in Pezzottify through
+Trusted apps on the same device can find and play music in Pezzottify through
 a bound service. There is no account to link and no token: Pezzottify acts as
 whoever is signed in to it, and the server isn't involved in the connection.
 
 ## Who may call
 
 `AppToolsService` is exported, and every call checks the caller: its package
-name, alone in its UID, and its signing certificate must be the ones in the
+name, alone in its UID, and its signing certificate must be among those in the
 build's configuration. Without them nobody may call (the default), nor can
 anybody before Android 9.
 
@@ -17,6 +18,8 @@ anybody before Android 9.
 # local.properties, or -PconnectionPropertiesFile
 appTools.clientPackage=com.example.assistant
 appTools.clientCertificate=<64 hex SHA-256 of its signing certificate>
+# more apps, or all of them
+appTools.clients=com.example.tv=<64 hex>,com.example.other=<64 hex>
 ```
 
 The client should check Pezzottify's certificate too, before binding.

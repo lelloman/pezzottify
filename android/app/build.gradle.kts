@@ -375,7 +375,8 @@ android.defaultConfig {
     // query an unresolvable host and therefore see no broker.
     manifestPlaceholders["oidcBrokerQueryHost"] = if (brokerEnabled) checkNotNull(brokerIssuerHost) else "unconfigured.invalid"
 
-    // The app that may use this one's tools on the same device (docs/app-tools.md).
+    // The apps that may use this one's tools on the same device (docs/app-tools.md): one in the
+    // client properties, any more in appTools.clients.
     val appToolsPackage = deploymentProperty("appTools.clientPackage").trim()
     val appToolsCertificate = deploymentProperty("appTools.clientCertificate").trim()
     require(
@@ -384,8 +385,12 @@ android.defaultConfig {
                 appToolsCertificate.matches(Regex("[a-fA-F0-9]{64}"))
             )
     ) { "appTools.clientPackage and a 64-hex appTools.clientCertificate must be set together" }
-    buildConfigField("String", "APP_TOOLS_CLIENT_PACKAGE", appToolsPackage.asBuildConfigString())
-    buildConfigField("String", "APP_TOOLS_CLIENT_CERTIFICATE", appToolsCertificate.asBuildConfigString())
+    val appToolsClients = deploymentProperty("appTools.clients").split(',').map { it.trim() }.filter { it.isNotEmpty() } +
+        listOf("$appToolsPackage=$appToolsCertificate").filter { appToolsPackage.isNotEmpty() }
+    require(appToolsClients.all { it.matches(Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+=[a-fA-F0-9]{64}")) }) {
+        "appTools.clients must be package=<64 hex certificate SHA-256> pairs, separated by commas"
+    }
+    buildConfigField("String", "APP_TOOLS_CLIENTS", appToolsClients.joinToString(",").asBuildConfigString())
 
     // Server config from local.properties
     // An explicit server.baseUrl pins the server: the login flow hides the server field and the
@@ -486,6 +491,7 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.truth)
     testImplementation(libs.mockk)
+    testImplementation(libs.robolectric)
     testImplementation(libs.kotlinx.coroutines.test)
 
     androidTestImplementation(libs.androidx.junit)

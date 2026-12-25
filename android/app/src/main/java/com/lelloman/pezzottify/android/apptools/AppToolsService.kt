@@ -18,7 +18,7 @@ import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 /**
- * Lets one trusted app on this device (Ugo) find and play music here:
+ * Lets the trusted apps on this device (Ugo, PezzotTV) find and play music here:
  * docs/app-tools.md. Every call checks who is asking, so the service can be
  * exported.
  */
@@ -37,7 +37,7 @@ class AppToolsService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val tools by lazy { AppTools(toolRegistry, authStore, player) }
     private val trusted by lazy {
-        TrustedCaller(applicationContext, BuildConfig.APP_TOOLS_CLIENT_PACKAGE, BuildConfig.APP_TOOLS_CLIENT_CERTIFICATE)
+        TrustedCaller(applicationContext, BuildConfig.APP_TOOLS_CLIENTS)
     }
 
     private val binder = object : IAppTools.Stub() {
