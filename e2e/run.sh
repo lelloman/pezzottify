@@ -87,9 +87,14 @@ if [ ${#PYTEST_ARGS[@]} -eq 0 ]; then
 fi
 
 set +e
-docker compose run --rm test-runner "${PYTEST_ARGS[@]}"
+docker compose run --build --rm test-runner "${PYTEST_ARGS[@]}"
 TEST_EXIT_CODE=$?
 set -e
+
+if [ $TEST_EXIT_CODE -ne 0 ]; then
+    echo "=== Last pezzottify-server logs ==="
+    docker compose logs --no-color --tail 200 pezzottify-server || true
+fi
 
 # Copy test results if available
 RESULTS_CONTAINER=$(docker compose ps -q test-runner 2>/dev/null || true)

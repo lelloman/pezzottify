@@ -9,25 +9,43 @@
 [advisories]
 ignore = [
     # owner: backend maintainers
-    # rationale: protobuf is used by prometheus for metric encoding only; the
-    # vulnerable untrusted-message parsing API is not used. Prometheus 0.13
-    # requires protobuf 2.x, so this needs an upstream-compatible migration.
-    # expires: 2026-11-15
+    # rationale: protobuf is used by prometheus, and the server only encodes
+    # metrics as text; the vulnerable parsing of untrusted messages is not used.
+    # Fixed in protobuf 3.7.2, which needs the breaking prometheus 0.14.
+    # expires: 2027-03-25
     "RUSTSEC-2024-0437",
 
     # owner: backend maintainers
-    # rationale: rsa is pulled in by openidconnect for public-key signature
-    # verification. Pezzottify performs no RSA private-key operations, which are
-    # the timing-sensitive operation described by this no-fix advisory.
-    # expires: 2026-11-15
+    # rationale: rsa 0.9 is pulled in by openidconnect, for public-key signature
+    # verification, and by web-push (jwt-simple), which signs with ES256 only.
+    # Pezzottify performs no RSA private-key operations, the timing-sensitive
+    # ones. Fixed in rsa 0.10, which the latest releases of both still exclude.
+    # expires: 2027-03-25
     "RUSTSEC-2023-0071",
 
     # owner: backend maintainers
     # rationale: rkyv is an optional rust_decimal dependency recorded in the
     # lockfile, but its feature is not enabled in the resolved build graph and
     # Pezzottify does not deserialize rkyv archives.
-    # expires: 2026-11-15
+    # expires: 2027-03-25
     "RUSTSEC-2026-0235",
+
+    # owner: backend maintainers
+    # rationale: crypto-bigint 0.5 comes with p256 0.13, used for the VAPID key
+    # that signs Web Push tokens (web-push, jwt-simple). Signing runs in the
+    # background push dispatcher, mixed with encryption and network calls, and no
+    # request waits for it, so clients get no usable timing of it. Fixed with
+    # p256 0.14, which no web-push release supports yet.
+    # expires: 2027-03-25
+    "RUSTSEC-2026-0387",
+
+    # owner: backend maintainers
+    # rationale: the bug needs a database file with a crafted -wal file next to
+    # it. The server opens only databases in its own db_dir, written by itself or
+    # the operator, and accepts no database file from clients. Fixed in
+    # rusqlite 0.41 (SQLite 3.54), a breaking upgrade from 0.33.
+    # expires: 2027-03-25
+    "RUSTSEC-2026-0459",
 ]
 
 [database]

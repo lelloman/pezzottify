@@ -1,11 +1,14 @@
+# No bind mounts: images carry the seed, config and tests, so the stack also runs
+# on a Docker daemon that cannot see this checkout (CI uses a remote one).
 services:
   pezzottify-server-init:
     build:
       context: .
       dockerfile: Dockerfile.seed
+      args:
+        SERVER_IMAGE: ${E2E_SERVER_IMAGE:-pezzottify-e2e-server:latest}
     volumes:
       - catalog-data:/data
-      - ./seed:/seed:ro
     entrypoint: ["/bin/bash", "/seed/seed_entrypoint.sh"]
     environment:
       - DB_DIR=/data/db
@@ -29,7 +32,7 @@ services:
   pezzottify-server:
     # Allow the application its full 30-second shutdown budget.
     stop_grace_period: 35s
-    image: pezzottify-e2e-server:latest
+    image: ${E2E_SERVER_IMAGE:-pezzottify-e2e-server:latest}
     build:
       context: ..
       dockerfile: pezzottify-server/Dockerfile
@@ -38,11 +41,10 @@ services:
         VITE_OIDC_CLIENT_ID: pezzottify-e2e
     volumes:
       - catalog-data:/data
-      - ./config.toml:/app/config.toml:ro
     command:
       - pezzottify-server
       - --config
-      - /app/config.toml
+      - /data/config.toml
     healthcheck:
       test: ["CMD", "bash", "-c", "echo > /dev/tcp/localhost/3001"]
       interval: 2s
@@ -61,7 +63,6 @@ services:
       context: .
       dockerfile: Dockerfile.test-runner
     volumes:
-      - .:/e2e:ro
       - test-results:/test-results
     working_dir: /e2e
     environment:

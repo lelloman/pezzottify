@@ -1,0 +1,69 @@
+name: Dependency audit
+
+# RustSec advisories for the server's lock file. New advisories appear without
+# any change here, so this also runs weekly; pull requests run it only when they
+# change the dependencies or the exceptions. Accepted advisories, each with a
+# reason and an expiry date, are in pezzottify-server/.cargo/audit.toml.
+#
+# Runs only when its inputs change, so it cannot be a required check.
+#
+# Repository variable, the job is skipped where it is not set (forks, mirrors):
+#   CI_RUNNER    runner label for the job
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - "pezzottify-server/Cargo.lock"
+      - "pezzottify-server/Cargo.toml"
+      - "pezzottify-server/.cargo/**"
+      - ".forgejo/workflows/audit.yml"
+  push:
+    branches: [master]
+    paths:
+      - "pezzottify-server/Cargo.lock"
+      - "pezzottify-server/Cargo.toml"
+      - "pezzottify-server/.cargo/**"
+      - ".forgejo/workflows/audit.yml"
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_AUDIT_VERSION: 0.22.2
+
+jobs:
+  audit:
+    name: audit
+    if: ${{ vars.CI_RUNNER != '' }}
+    runs-on: ${{ vars.CI_RUNNER }}
+    timeout-minutes: 30
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: https://github.com/dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache cargo-audit
+        id: cargo-audit
+        uses: https://data.forgejo.org/actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_AUDIT_VERSION }}
+
+      - name: Install cargo-audit
+        if: ${{ steps.cargo-audit.outputs.cache-hit != 'true' }}
+        run: cargo install cargo-audit --version "$CARGO_AUDIT_VERSION" --locked
+
+      # From the server directory, so cargo-audit reads its .cargo/audit.toml.
+      - name: Audit locked dependencies
+        working-directory: pezzottify-server
+        run: cargo audit
