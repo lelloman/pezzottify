@@ -36,6 +36,7 @@ RUN playwright install chromium
 RUN mkdir -p /test-results
 
 WORKDIR /e2e
+COPY . /e2e
 
 ENTRYPOINT ["python", "-m", "pytest"]
 CMD ["tests/", "-v", "--tb=short"]

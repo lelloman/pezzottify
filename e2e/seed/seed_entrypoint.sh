@@ -9,6 +9,9 @@ echo "=== E2E Seed Entrypoint ==="
 echo "DB_DIR=$DB_DIR"
 echo "MEDIA_DIR=$MEDIA_DIR"
 
+# The server reads its config from the shared volume.
+cp "$SEED_DIR/config.toml" /data/config.toml
+
 # Skip if already seeded (idempotent re-runs)
 if [ -f "$DB_DIR/catalog.db" ] && [ -f "$DB_DIR/user.db" ]; then
     echo "=== Seed data already exists, skipping ==="

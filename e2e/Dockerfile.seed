@@ -1,4 +1,5 @@
-FROM pezzottify-e2e-server:latest AS cli-source
+ARG SERVER_IMAGE=pezzottify-e2e-server:latest
+FROM ${SERVER_IMAGE} AS cli-source
 
 FROM python:3.12-slim
 
@@ -11,3 +12,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=cli-source /usr/local/bin/cli-auth /usr/local/bin/cli-auth
 
 WORKDIR /seed
+
+COPY seed/ /seed/
+COPY config.toml /seed/config.toml

@@ -81,12 +81,7 @@ class TestUserApi:
                     if item["device_uuid"] == device_uuid
                 )
                 assert device["device_type"] == "web"
-                assert device["share_policy"] == {
-                    "mode": "deny_everyone",
-                    "allow_users": [],
-                    "allow_roles": [],
-                    "deny_users": [],
-                }
+                assert device["share_policy"] == {"mode": "only_me"}
             finally:
                 await api.close()
 
